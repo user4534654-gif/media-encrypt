@@ -18,8 +18,8 @@ import urllib.parse
 import requests
 from PIL import Image
 from flask import Flask, request, jsonify, render_template, send_from_directory, Response, send_file
-from core.crypto import clean_key, hash_str
-from core.grid_utils import format_center_key
+from core.crypto import clean_key, hash_str, normalize_color_invert
+from core.grid_utils import format_center_key, parse_grid_align, parse_guard_band
 from core.pipeline import process_media
 from core.metadata_prober import probe_media_file, is_image_filename, writable_image_ext
 from core.metadata import load_project_metadata
@@ -693,7 +693,7 @@ def vault_file_info():
         "filename": safe_filename,
         "folder": folder,
         "size_bytes": size_bytes,
-        "url": f"/vault/{folder}/{safe_filename}",
+        "url": f"/api/vault/serve?folder={urllib.parse.quote(folder, safe='')}&filename={urllib.parse.quote(safe_filename, safe='')}",
     })
 
 @app.route('/api/process', methods=['POST'])
@@ -741,6 +741,9 @@ def process_api():
             'vid_bitrate': request.form.get('vid_bitrate', '3000k'),
             'vid_preset': request.form.get('vid_preset', 'medium'),
             'scramble_tune': request.form.get('scramble_tune', 'off'),
+            'grid_align': request.form.get('grid_align', 'off'),
+            'guard_band': parse_guard_band(request.form.get('guard_band', 'off')),
+            'color_invert': normalize_color_invert(request.form.get('color_invert', 'off')),
             'aud_sr': sanitize_audio_sr(raw_aud_sr, raw_aud_codec),
             'aud_codec': raw_aud_codec,
             'aud_bitrate': request.form.get('aud_bitrate', '192k'),
@@ -821,6 +824,9 @@ def process_api():
                 'export_svg': request.form.get('export_svg', 'true') == 'true',
                 'export_timeline': request.form.get('export_timeline', 'true') == 'true'
             })
+            if options.get('video_encrypt_mode') == 'packed':
+                # Packed: composite only; no audio scrambling, no |a key tag.
+                options['process_audio'] = False
             
             sid = request.form.get('sid', '').strip() or secrets.token_hex(4)
             options['seed'] = hash_str(sid)
@@ -874,12 +880,22 @@ def process_api():
                 key = f"{options['cols']}x{options['rows']}|{sid}"
                 if options.get('center'):
                     key += format_center_key(options.get('center_size', '1/4'))
+                elif parse_grid_align(options.get('grid_align')) > 0:
+                    key += f"|ga_{parse_grid_align(options.get('grid_align'))}"
+                if parse_guard_band(options.get('guard_band')) > 0:
+                    key += f"|gb_{parse_guard_band(options.get('guard_band'))}"
+                if options.get('color_invert') == 'full':
+                    key += "|ci_all"
+                elif options.get('color_invert') == 'blocks':
+                    key += "|ci_blk"
                         
                 # Append video encryption mode tag
                 if options['video_encrypt_mode'] == 'center':
                     key += "|em_cnt"
                 elif options['video_encrypt_mode'] == 'both':
                     key += "|em_both"
+                elif options['video_encrypt_mode'] == 'packed':
+                    key += "|em_pack"
                     
                 key += "|a"
                 key += f"|{method_tag}"
@@ -924,12 +940,22 @@ def process_api():
                 key = f"{options['cols']}x{options['rows']}|{sid}"
                 if options.get('center'):
                     key += format_center_key(options.get('center_size', '1/4'))
+                elif parse_grid_align(options.get('grid_align')) > 0:
+                    key += f"|ga_{parse_grid_align(options.get('grid_align'))}"
+                if parse_guard_band(options.get('guard_band')) > 0:
+                    key += f"|gb_{parse_guard_band(options.get('guard_band'))}"
+                if options.get('color_invert') == 'full':
+                    key += "|ci_all"
+                elif options.get('color_invert') == 'blocks':
+                    key += "|ci_blk"
                         
                 # Append video encryption mode tag
                 if options['video_encrypt_mode'] == 'center':
                     key += "|em_cnt"
                 elif options['video_encrypt_mode'] == 'both':
                     key += "|em_both"
+                elif options['video_encrypt_mode'] == 'packed':
+                    key += "|em_pack"
 
             out_path = os.path.join(ENCRYPTED_FOLDER, f"locked_{base_name}{out_ext}")
             LiveDebugger.log("Start Process", f"Encrypting '{filename}' -> '{out_path}' | Key: '{key}'", level="INFO", module="HTTP", extra="Modules: Flask, core.pipeline")
@@ -960,7 +986,10 @@ def process_api():
                 'aud_track': 'both',
                 'has_custom_audio': False,
                 'track_l_enc': True,
-                'track_r_enc': True
+                'track_r_enc': True,
+                'grid_align': 'off',
+                'guard_band': 0,
+                'color_invert': 'off',
             })
             
             if raw_key.startswith("|a"):
@@ -987,6 +1016,14 @@ def process_api():
                         options['carrier_freq'] = int(part[3:])
                     elif part.startswith('v_'):
                         options['vol_factor'] = float(part[2:])
+                    elif part.startswith('ga_'):
+                        options['grid_align'] = part[3:]
+                    elif part.startswith('gb_'):
+                        options['guard_band'] = parse_guard_band(part[3:])
+                    elif part == 'ci_all':
+                        options['color_invert'] = 'full'
+                    elif part == 'ci_blk':
+                        options['color_invert'] = 'blocks'
                     elif part == 'at_l':
                         options['aud_track'] = 'left'
                     elif part == 'at_r':
@@ -1026,6 +1063,8 @@ def process_api():
                         options['video_encrypt_mode'] = 'center'
                     elif part == 'em_both':
                         options['video_encrypt_mode'] = 'both'
+                    elif part == 'em_pack':
+                        options['video_encrypt_mode'] = 'packed'
                     elif part == 'at_l':
                         options['aud_track'] = 'left'
                     elif part == 'at_r':
@@ -1048,6 +1087,14 @@ def process_api():
                         options['carrier_freq'] = int(part[3:])
                     elif part.startswith('v_'):
                         options['vol_factor'] = float(part[2:])
+                    elif part.startswith('ga_'):
+                        options['grid_align'] = part[3:]
+                    elif part.startswith('gb_'):
+                        options['guard_band'] = parse_guard_band(part[3:])
+                    elif part == 'ci_all':
+                        options['color_invert'] = 'full'
+                    elif part == 'ci_blk':
+                        options['color_invert'] = 'blocks'
 
             out_path = os.path.join(DECRYPTED_FOLDER, f"restored_{base_name}{out_ext}")
             LiveDebugger.log("Start Process", f"Decrypting '{filename}' -> '{out_path}' | Key: '{raw_key}'", level="INFO", module="HTTP", extra="Modules: Flask, core.pipeline")
@@ -1228,8 +1275,10 @@ def scan_qr_api():
         import numpy as np
 
         img = None
-        if 'file' in request.files and request.files['file'].filename:
-            file_bytes = np.frombuffer(request.files['file'].read(), np.uint8)
+        # The UI uploads this field as 'qr_image'; older callers use 'file'.
+        uploaded = request.files.get('qr_image') or request.files.get('file')
+        if uploaded and uploaded.filename:
+            file_bytes = np.frombuffer(uploaded.read(), np.uint8)
             img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
         elif request.form.get('vault_filename'):
             v_name = os.path.basename(request.form.get('vault_filename'))
@@ -1326,6 +1375,72 @@ def serve_vault_file(folder, filename):
     mime, _ = mimetypes.guess_type(path)
     return send_file(path, conditional=True, mimetype=mime)
 
+def _vault_query_path():
+    """Resolve a vault file from query parameters.
+
+    Tunnel proxies can decode %23 in a URL path to '#', which turns the rest
+    of the path into a fragment before Flask ever sees it. Filenames that
+    start with '#' therefore break path-based routes. Query strings keep the
+    whole filename intact, so serve/download/delete below use this helper.
+    """
+    folder = request.args.get('folder', 'input')
+    filename = request.args.get('filename', '')
+    if folder == 'input':
+        target_dir = INPUT_FOLDER
+    elif folder == 'encrypted':
+        target_dir = ENCRYPTED_FOLDER
+    elif folder == 'decrypted':
+        target_dir = DECRYPTED_FOLDER
+    else:
+        return None, None, (jsonify({"error": "invalid folder"}), 400)
+    if not filename or os.path.basename(filename) != filename:
+        return None, None, (jsonify({"error": "invalid filename"}), 400)
+    return target_dir, os.path.join(target_dir, filename), None
+
+@app.route('/api/vault/serve', methods=['GET'])
+def serve_vault_file_query():
+    _, path, error = _vault_query_path()
+    if error:
+        return error
+    if not os.path.exists(path):
+        return "File not found", 404
+    mime, _ = mimetypes.guess_type(path)
+    return send_file(path, conditional=True, mimetype=mime)
+
+@app.route('/api/vault/download', methods=['GET'])
+def download_vault_file():
+    _, path, error = _vault_query_path()
+    if error:
+        return error
+    if not os.path.exists(path):
+        return "File not found", 404
+    mime, _ = mimetypes.guess_type(path)
+    return send_file(path, as_attachment=True, download_name=os.path.basename(path), mimetype=mime)
+
+@app.route('/api/vault/delete', methods=['POST'])
+def delete_vault_file_query():
+    data = request.json or {}
+    folder = data.get('folder', 'input')
+    filename = data.get('filename', '')
+    if folder == 'input':
+        target_dir = INPUT_FOLDER
+    elif folder == 'encrypted':
+        target_dir = ENCRYPTED_FOLDER
+    elif folder == 'decrypted':
+        target_dir = DECRYPTED_FOLDER
+    else:
+        return jsonify({"error": "invalid folder"}), 400
+    if not filename or os.path.basename(filename) != filename:
+        return jsonify({"error": "invalid filename"}), 400
+    path = os.path.join(target_dir, filename)
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError as e:
+            return jsonify({"error": f"Could not delete file: {e}"}), 500
+        return jsonify({"status": "ok"})
+    return jsonify({"status": "not_found"}), 404
+
 @app.route('/api/vault/<folder>/<path:filename>', methods=['DELETE'])
 def delete_vault_file(folder, filename):
     if folder == 'input':
@@ -1397,6 +1512,16 @@ def open_file():
     return jsonify({"status": "ok"})
 
 if __name__ == '__main__':
+    if '--headless' in sys.argv:
+        # No Flask server, no tunnel, no browser — same JobManager/routes as UI.
+        from core.headless import run as headless_run
+        sys.exit(headless_run(
+            sys.argv[1:], app=app, job_manager=job_manager,
+            save_key_file=save_key_file, resolve_auto_quality=resolve_auto_quality,
+            sanitize_audio_sr=sanitize_audio_sr,
+            input_folder=INPUT_FOLDER, encrypted_folder=ENCRYPTED_FOLDER,
+            decrypted_folder=DECRYPTED_FOLDER))
+
     parser = argparse.ArgumentParser(description="Media-Encrypt Studio Local Server")
     parser.add_argument("--port", type=int, default=5050, help="Port to run Flask server on")
     parser.add_argument("--host", type=str, default=None, help="Host to bind Flask server to")

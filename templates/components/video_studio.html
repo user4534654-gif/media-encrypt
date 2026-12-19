@@ -97,11 +97,12 @@
                         <span style="font-size: 11px; color: #888;">3</span>
                     </div>
 
-                    <label class="ios-label" style="margin-top: 10px;">Video Encryption Target<span class="help-tip">❔<span class="tooltip-text">Choose which video layer is scrambled: Background Only, Central Video Only, or Both.</span></span></label>
+                    <label class="ios-label" style="margin-top: 10px;">Video Encryption Target<span class="help-tip">❔<span class="tooltip-text">Choose which video layer is scrambled: Background Only, Central Video Only, or Both.<br><br>Packed: neither layer is scrambled by this job. Upload an ALREADY-ENCRYPTED video as the center one and it is pasted untouched into the cover (cover also stays plain). Decrypting a packed file outputs ONLY the center video, zoomed to full frame — then decrypt that file with its own key.</span></span></label>
                     <select id="video_encrypt_mode" class="ios-select">
                         <option value="external" selected>External Video (Background) Only</option>
                         <option value="center">Central Video Only</option>
                         <option value="both">Both (External & Center)</option>
+                        <option value="packed">Packed: center is pre-encrypted (scramble nothing)</option>
                     </select>
 
                     <label class="ios-label" style="margin-top: 10px;">Center Video End Action<span class="help-tip">❔<span class="tooltip-text">Action if central video ends before background video. Loop: restart. Freeze: freeze last frame. Black: black screen.</span></span></label>
@@ -157,7 +158,7 @@
 
                         <!-- Interactive 8-Handle Region Box -->
                         <div id="patchRegionBox" class="patch-region-box" style="left: 20%; top: 20%; width: 60%; height: 60%;">
-                            <div class="patch-region-box-badge">🔒 ENCRYPT ZONE</div>
+                            <div class="patch-region-box-badge" id="patchRegionBadge">🔒 ENCRYPT ZONE</div>
                             <div class="patch-resize-handle nw" data-handle="nw"></div>
                             <div class="patch-resize-handle n" data-handle="n"></div>
                             <div class="patch-resize-handle ne" data-handle="ne"></div>
@@ -246,11 +247,11 @@
                         <!-- Invert Zone -->
                         <div style="display: flex; justify-content: space-between; align-items: center;">
                             <div>
-                                <label class="ios-label" style="margin-bottom: 2px;">Invert Encryption Zone</label>
-                                <div style="font-size: 11px; color: #666;">Scramble outside the box; keep region inside untouched</div>
+                                <label class="ios-label" style="margin-bottom: 2px;">Invert: encrypt OUTSIDE the box<span class="help-tip">❔<span class="tooltip-text">Normal: only the inside of the marker box is scrambled.<br><br>Inverted: everything OUTSIDE the box is scrambled and the inside stays clean/playable. Works together with the optical markers below (key gets an _inv tag, e.g. |opt_out_inv) and decrypts fully automatically in both the desktop and the online decryptor.</span></span></label>
+                                <div style="font-size: 11px; color: #666;">Scramble everything outside the marker box; inside stays untouched</div>
                             </div>
                             <label class="ios-switch-label">
-                                <input type="checkbox" id="patchRoiInvert">
+                                <input type="checkbox" id="patchRoiInvert" onchange="syncPatchRegionBadge()">
                             </label>
                         </div>
 
@@ -294,40 +295,71 @@
         <div class="collapse-content hidden" id="vidCollapseContent">
             <div class="ios-group-container" id="vidSettings" style="border-bottom: 1px solid #c8c7cc;">
 
-                <!-- ⚡ Auto Quality: one slider drives the whole encode -->
-                <div class="auto-quality-card" id="autoQualityCard">
-                    <div class="auto-quality-head">
+                <!-- Quality Mode: strictly 1 of 2 (Auto | Manual) -->
+                <div class="segmented-control vid-quality-tabs" id="vidQualityModeTabs" role="radiogroup" aria-label="Video Quality Mode">
+                    <button type="button" id="vidQualityModeAuto" class="segment-btn active" role="radio" aria-checked="true" onclick="setQualityMode('auto')">⚡ Auto</button>
+                    <button type="button" id="vidQualityModeManual" class="segment-btn" role="radio" aria-checked="false" onclick="setQualityMode('manual')">🛠️ Manual</button>
+                </div>
+
+                <!-- 1. AUTO MODE SUMMARY -->
+                <div class="auto-quality-card" id="autoQualitySummaryCard">
+                    <div class="auto-quality-head" style="margin-bottom: 4px;">
                         <div class="auto-quality-headings">
-                            <div class="auto-quality-title">⚡ Auto Quality</div>
-                            <div class="auto-quality-sub">Pick the output size; the bitrate is computed for you.</div>
+                            <div class="auto-quality-title">⚡ Auto Quality (CRF + maxrate)</div>
+                            <div class="auto-quality-sub">Targets input file size (0%) automatically without manual bitrate tuning.</div>
                         </div>
-                        <label class="ios-switch-label">
-                            <input type="checkbox" id="autoQualityToggle" checked onchange="setAutoQualityEnabled(this.checked)">
-                        </label>
                     </div>
-                    <div class="auto-quality-body" id="autoQualityBody">
-                        <div class="auto-quality-slider-head">
-                            <label class="ios-label" style="margin-bottom: 0;">Target size vs input <span id="autoQualityPctVal" class="auto-quality-pct">+0%</span><span class="help-tip">❔<span class="tooltip-text">How big the finished video should be compared to the source file.<br><br>0% = the same size as the input, +20% = 20% bigger, −50% = half the size.<br><br>The size budget is split between video and audio. In Center mode the pasted video sets a quality floor, so the result can come out bigger than the target. Targets the encoders cannot reach are clamped and reported.</span></span></label>
-                            <span id="autoQualityTargetVal" class="auto-quality-target">—</span>
-                        </div>
-                        <div class="auto-quality-slider">
-                            <span class="auto-quality-end">−50%</span>
-                            <input type="range" id="autoQualityPct" min="-50" max="100" step="5" value="0" style="flex: 1; accent-color: #007aff;" oninput="onAutoQualityPct(this.value)">
-                            <span class="auto-quality-end">+100%</span>
-                        </div>
-                        <div id="autoQualityReadout" class="auto-quality-readout">Select a video to see the size target.</div>
-                    </div>
+                    <div id="autoModeReadout" class="auto-quality-readout">Select a video to see the auto estimate.</div>
                 </div>
 
-                <!-- Basic / Extended sub-tabs -->
-                <div class="segmented-control vid-quality-tabs" id="vidQualityTabs">
-                    <button type="button" id="vidQualityTabBasic" class="segment-btn active" onclick="switchVidQualityTab('basic')">Basic</button>
-                    <button type="button" id="vidQualityTabExtended" class="segment-btn" onclick="switchVidQualityTab('extended')">Extended</button>
-                </div>
+                <!-- 2. MANUAL MODE CONTROLS (hidden in Auto mode) -->
+                <div id="manualQualityPanel" class="hidden">
+                    <!-- Target Size (%) -->
+                    <div class="auto-quality-card" id="autoQualityCard">
+                        <div class="auto-quality-head" style="margin-bottom: 6px;">
+                            <div class="auto-quality-headings">
+                                <div class="auto-quality-title">📏 Target Size vs Input <span id="manualSizeActiveBadge" style="font-size: 11px; color: #007aff; font-weight: 600;">(Active)</span></div>
+                                <div class="auto-quality-sub">Scale output size relative to the source file using CRF + maxrate.</div>
+                            </div>
+                        </div>
+                        <div class="auto-quality-body" id="autoQualityBody">
+                            <div class="auto-quality-slider-head">
+                                <label class="ios-label" style="margin-bottom: 0;">Target size vs input <span id="autoQualityPctVal" class="auto-quality-pct">+0%</span><span class="help-tip">❔<span class="tooltip-text">How big the finished video should be compared to the source file.<br><br>0% = the same size as the input, +20% = 20% bigger, −50% = half the size.<br><br>The size budget is split between video and audio. In Center mode the pasted video sets a quality floor, so the result can come out bigger than the target. Targets the encoders cannot reach are clamped and reported.</span></span></label>
+                                <span id="autoQualityTargetVal" class="auto-quality-target">—</span>
+                            </div>
+                            <div class="auto-quality-slider">
+                                <span class="auto-quality-end">−50%</span>
+                                <input type="range" id="autoQualityPct" min="-50" max="100" step="5" value="0" style="flex: 1; accent-color: #007aff;" oninput="onAutoQualityPct(this.value)">
+                                <span class="auto-quality-end">+100%</span>
+                            </div>
+                            <div id="autoQualityReadout" class="auto-quality-readout">Select a video to see the size target.</div>
+                        </div>
+                    </div>
 
-                <!-- BASIC PANE -->
-                <div id="vidQualityPaneBasic">
-                <div class="ios-group-row-grid">
+                    <!-- Manual Bitrate Slider -->
+                    <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
+                        <div class="flex-row" style="justify-content: space-between; display: flex; align-items: center; margin-bottom: 5px;">
+                            <label class="ios-label" id="v_bit_label" style="margin-bottom: 0;"><span id="v_bit_label_text">Max Dynamic Bitrate: 3000k</span> <span id="manualBitrateActiveBadge" style="font-size: 11px; color: #007aff; font-weight: 600; display: none;">(Active)</span><span class="help-tip">❔<span class="tooltip-text">Upper ceiling for dynamic video bitrate (Constrained VBR). Dragging this slider or applying a wave switches from Target Size (%) to manual bitrate control.</span></span></label>
+                        </div>
+                        <div id="vidBitrateSliderContainer" style="display: flex; align-items: center; gap: 12px;">
+                            <input type="range" id="v_bit_slider" min="500" max="25000" step="500" value="3000" style="flex: 1; accent-color: #007aff;" oninput="onManualBitrateInput()">
+                            <span id="v_bit_val" style="font-size: 13px; font-weight: bold; width: 60px; text-align: right;">3000k</span>
+                        </div>
+                    </div>
+
+                    <!-- Dynamic Bitrate Wave -->
+                    <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
+                        <label class="ios-label">Dynamic Bitrate Wave<span class="help-tip">❔<span class="tooltip-text">Shape the bitrate over time: drag the timeline points up/down (start → middle → end). The master slider shifts the whole wave. Encoded as constrained VBR: average = target, peak = ceiling.<br><br>Green curve = encrypt zones over time (steers Zone Priority strength along the timeline).</span></span></label>
+                        <div style="display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap;">
+                            <button type="button" class="ios-btn-small" id="bitrateWaveBtn" onclick="openBitrateWave()" title="Shape the dynamic bitrate as a wave: drag timeline points, shift everything with the master slider">🌊 Open Wave Editor</button>
+                            <span id="autoQualityWaveHint" class="auto-quality-hint"></span>
+                        </div>
+                        <div id="vidBitrateWaveInfo" style="display: none; margin-top: 6px; font-size: 12px; color: #2e7d32; font-weight: 600;"></div>
+                    </div>
+                </div><!-- /MANUAL MODE CONTROLS -->
+
+                <!-- Shared Format / Codec / Preset & Advanced Video Options -->
+                <div class="ios-group-row-grid" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
                     <div>
                         <label class="ios-label">Format<span class="help-tip">❔<span class="tooltip-text">The file container type for the exported video or image.</span></span></label>
                         <select id="v_fmt" class="ios-select">
@@ -370,16 +402,6 @@
                         </select>
                     </div>
                 </div>
-                <!-- Manual Bitrate Slider (used when Auto Quality is off) -->
-                <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
-                    <div class="flex-row" style="justify-content: space-between; display: flex; align-items: center; margin-bottom: 5px;">
-                        <label class="ios-label" id="v_bit_label" style="margin-bottom: 0;"><span id="v_bit_label_text">Max Dynamic Bitrate: 3000k</span><span class="help-tip">❔<span class="tooltip-text">Upper ceiling for dynamic video bitrate (Constrained VBR). Bitrate scales down on simple scenes and up to this limit on complex scenes. Turn Auto Quality on to let the target size pick this for you.</span></span></label>
-                    </div>
-                    <div id="vidBitrateSliderContainer" style="display: none; align-items: center; gap: 12px;">
-                        <input type="range" id="v_bit_slider" min="500" max="25000" step="500" value="3000" style="flex: 1; accent-color: #007aff;">
-                        <span id="v_bit_val" style="font-size: 13px; font-weight: bold; width: 60px; text-align: right;">3000k</span>
-                    </div>
-                </div>
                 <!-- Spatial Compression Mode -->
                 <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
                     <label class="ios-label">Spatial Compression Mode<span class="help-tip">❔<span class="tooltip-text">Off: capped ABR — target = ceiling = slider, enforced via maxrate.<br><br>Zone Priority: the background OUTSIDE your encrypt zones is gently softened before encoding, so the encoder's rate control feeds the saved bits into the sharp scrambled zones (measured: cleaner zone restore at the same file size). Works on any codec/GPU. Price: background gets slightly softer — tune with Strength.</span></span></label>
@@ -412,26 +434,23 @@
                 <!-- Scramble-tuned encode (measured +3-5 dB on scrambled content) -->
                 <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px; display: flex; flex-direction: row; align-items: center; justify-content: space-between;">
                     <div>
-                        <label class="ios-label" style="margin-bottom: 2px;">Scramble-Tuned Encode<span class="help-tip">❔<span class="tooltip-text">Encoder flags tuned for block-shuffled video (no-deblock, psy-off, SSIM tune, extra chroma bits on x264/x265). Measured +3-5 dB restore quality at the same bitrate. No effect on VP9/AV1/HW encoders.</span></span></label>
+                        <label class="ios-label" style="margin-bottom: 2px;">Scramble-Tuned Encode<span class="help-tip">❔<span class="tooltip-text">Encoder flags tuned for block-shuffled video (no-deblock, no-sao, psy-off, SSIM tune, extra chroma bits on x264/x265). Measured +3-5 dB restore quality at the same bitrate. No effect on VP9/AV1/HW encoders.</span></span></label>
                         <span style="font-size: 11px; color: #888;">x264/x265 software encoders only</span>
                     </div>
                     <label class="ios-switch-label">
                         <input type="checkbox" id="scrambleTune" checked>
                     </label>
                 </div>
-                </div><!-- /BASIC PANE -->
-
-                <!-- EXTENDED PANE -->
-                <div id="vidQualityPaneExtended" class="hidden">
-                    <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
-                        <label class="ios-label">Dynamic Bitrate Wave<span class="help-tip">❔<span class="tooltip-text">Shape the bitrate over time: drag the timeline points up/down (start → middle → end). The master slider shifts the whole wave. Encoded as constrained VBR: average = target, peak = ceiling.<br><br>Green curve = encrypt zones over time (steers Zone Priority strength along the timeline).<br><br>A wave replaces the Auto Quality size target — switch Auto Quality off to shape a wave.</span></span></label>
-                        <div style="display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap;">
-                            <button type="button" class="ios-btn-small" id="bitrateWaveBtn" onclick="openBitrateWave()" title="Shape the dynamic bitrate as a wave: drag timeline points, shift everything with the master slider">🌊 Open Wave Editor</button>
-                            <span id="autoQualityWaveHint" class="auto-quality-hint"></span>
-                        </div>
-                        <div id="vidBitrateWaveInfo" style="display: none; margin-top: 6px; font-size: 12px; color: #2e7d32; font-weight: 600;"></div>
-                    </div>
-                </div><!-- /EXTENDED PANE -->
+                <!-- Macroblock-Aligned Grid (Experimental, ordinary video) -->
+                <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
+                    <label class="ios-label">Macroblock-Aligned Grid (Experimental)<span class="help-tip">❔<span class="tooltip-text">Snaps tile dimensions to codec macroblocks (16×16, 8×8, or 32×32) with zero cv2.resize; any non-multiple edge strip stays unscrambled. Applies to ordinary full-frame video only. Prevents chroma bleeding and seam ringing across block boundaries.</span></span></label>
+                    <select id="gridAlign" class="ios-select">
+                        <option value="off" selected>Off (Standard fractional grid)</option>
+                        <option value="16">16×16 (H.264 / H.265 Macroblock)</option>
+                        <option value="8">8×8 (Fine / 1080p-safe)</option>
+                        <option value="32">32×32 (HEVC / AV1 Superblock)</option>
+                    </select>
+                </div>
 
                 <input type="hidden" id="vid_bitrate_envelope" value="">
                 <!-- Dynamic Bitrate Wave Editor Modal (kept outside the panes: a
@@ -585,6 +604,15 @@
                     </div>
                 </div>
                 <div class="ios-group-row" style="border-top: 1px solid #e0e0e0;">
+                    <label class="ios-label">Tile Guard Band (Seam Protection)<span class="help-tip">❔<span class="tooltip-text">Adds a replicated edge border (1–4 px) around every block before encoding and crops it out on decrypt, isolating codec seam ringing and chroma bleeding from the real block pixels. Expands full-frame / Center video dimensions; fits inside ROI zones.</span></span></label>
+                    <select id="vidGuardBand" class="ios-select">
+                        <option value="off" selected>Off</option>
+                        <option value="1">1 px (Minimal)</option>
+                        <option value="2">2 px (Recommended)</option>
+                        <option value="4">4 px (Strong)</option>
+                    </select>
+                </div>
+                <div class="ios-group-row" style="border-top: 1px solid #e0e0e0;">
                     <label class="ios-label">SID Seed (Blank = Random)<span class="help-tip">❔<span class="tooltip-text">A custom key, password, or string to lock/unlock your scrambled visual blocks.</span></span></label>
                     <input type="text" id="sid" placeholder="e.g. apple123" class="ios-input">
                 </div>
@@ -611,6 +639,25 @@
                     <label class="ios-switch-label">
                         <input type="checkbox" id="generateQr">
                     </label>
+                </div>
+                <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; display: flex; flex-direction: row; align-items: center; justify-content: space-between;">
+                    <div>
+                        <label class="ios-label" style="margin-bottom: 2px;">Advanced Settings<span class="help-tip">❔<span class="tooltip-text">Reveals extra experimental encryption options (such as Color Inversion) that are hidden in standard mode.</span></span></label>
+                        <span style="font-size: 11px; color: #888;">Extra visual cipher options</span>
+                    </div>
+                    <label class="ios-switch-label">
+                        <input type="checkbox" id="vidAdvancedToggle" onchange="if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('vid', this.checked)">
+                    </label>
+                </div>
+                <div id="vidAdvancedSection" class="hidden" style="border-top: 1px solid #e0e0e0;">
+                    <div class="ios-group-row">
+                        <label class="ios-label">Color Inversion<span class="help-tip">❔<span class="tooltip-text">Off: normal colors.<br><br>Full Frame: inverts all colors (255 - RGB) in the encrypted area.<br><br>Random Blocks (50/50): each block has a 50/50 pseudo-random chance of being color-inverted, seeded from your SID key.</span></span></label>
+                        <select id="vidColorInvert" class="ios-select">
+                            <option value="off" selected>Off</option>
+                            <option value="full">Full Frame (Invert all colors)</option>
+                            <option value="blocks">Random Blocks (50/50 by seed)</option>
+                        </select>
+                    </div>
                 </div>
                 
                 <div class="ios-group-header" style="margin-top: 10px; text-transform: uppercase; font-size: 11px; margin-left: 14px;">Resolution & Aspect Ratio</div>

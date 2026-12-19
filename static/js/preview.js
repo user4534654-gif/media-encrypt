@@ -180,7 +180,12 @@ function syncEncBadgesFromMode(mode) {
 
     if (!bgBadge || !centerBadge) return;
 
-    if (mode === 'center') {
+    if (mode === 'packed') {
+        bgBadge.innerText = '🔓 Untouched';
+        bgBadge.style.color = '#333';
+        centerBadge.innerText = '📦 Packed (pre-encrypted)';
+        centerBadge.style.color = '#7a3b00';
+    } else if (mode === 'center') {
         bgBadge.innerText = '🔓 Untouched';
         bgBadge.style.color = '#333';
         centerBadge.innerText = '🔒 Encrypted';

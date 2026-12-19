@@ -13,15 +13,21 @@ const AUTO_QUALITY_MAX_KBPS = 25000;
 const AUTO_QUALITY_OVERHEAD_RATIO = 0.02;
 
 let autoQualityLastVideoKbps = 0;
+let vidQualityMode = 'auto';        // strictly 'auto' | 'manual'
+let manualRateSource = 'size';      // inside manual: 'size' (% slider) | 'bitrate' (slider / wave)
 
 // ── State helpers ────────────────────────────────────────────────────────────
 
+function getQualityMode() {
+    return vidQualityMode === 'manual' ? 'manual' : 'auto';
+}
+
 function autoQualityIsEnabled() {
-    const el = document.getElementById('autoQualityToggle');
-    return el ? el.checked : true;
+    return vidQualityMode === 'auto' || manualRateSource === 'size';
 }
 
 function autoQualityPct() {
+    if (vidQualityMode === 'auto') return 0;
     const el = document.getElementById('autoQualityPct');
     let v = el ? parseInt(el.value, 10) : 0;
     if (!isFinite(v)) v = 0;
@@ -29,39 +35,86 @@ function autoQualityPct() {
 }
 
 function getAutoQualityState() {
-    return { enabled: autoQualityIsEnabled(), pct: autoQualityPct() };
+    if (vidQualityMode === 'auto') {
+        return { enabled: true, pct: 0 };
+    }
+    return { enabled: manualRateSource === 'size', pct: autoQualityPct() };
 }
 
 // ── Mode switching ──────────────────────────────────────────────────────────
 
-// Turning Auto Quality ON clears the wave: a wave carries its own
-// bitrate and would silently replace the size target.
-function setAutoQualityEnabled(on, skipSave) {
-    const toggle = document.getElementById('autoQualityToggle');
-    if (toggle && toggle.checked !== !!on) toggle.checked = !!on;
+function setQualityMode(mode, skipSave) {
+    // Strictly one of 'auto' or 'manual' — cannot select both or turn both off.
+    vidQualityMode = (mode === 'manual') ? 'manual' : 'auto';
+    const isManual = (vidQualityMode === 'manual');
 
-    const body = document.getElementById('autoQualityBody');
-    if (body) body.classList.toggle('auto-quality-disabled', !on);
+    const autoBtn = document.getElementById('vidQualityModeAuto');
+    const manualBtn = document.getElementById('vidQualityModeManual');
+    if (autoBtn) {
+        autoBtn.classList.toggle('active', !isManual);
+        autoBtn.setAttribute('aria-checked', String(!isManual));
+    }
+    if (manualBtn) {
+        manualBtn.classList.toggle('active', isManual);
+        manualBtn.setAttribute('aria-checked', String(isManual));
+    }
 
-    const sliderBox = document.getElementById('vidBitrateSliderContainer');
-    if (sliderBox) sliderBox.style.display = on ? 'none' : 'flex';
+    const summaryCard = document.getElementById('autoQualitySummaryCard');
+    const manualPanel = document.getElementById('manualQualityPanel');
+    if (summaryCard) summaryCard.classList.toggle('hidden', isManual);
+    if (manualPanel) manualPanel.classList.toggle('hidden', !isManual);
 
-    if (on) {
+    if (!isManual) {
         const env = document.getElementById('vid_bitrate_envelope');
         if (env && env.value) {
             if (typeof clearBitrateWave === 'function') clearBitrateWave();
             else env.value = '';
         }
-    } else if (autoQualityLastVideoKbps > 0) {
-        // Hand the last computed bitrate over to the manual slider so
-        // switching modes does not jump.
-        const slider = document.getElementById('v_bit_slider');
-        const val = document.getElementById('v_bit_val');
-        const label = document.getElementById('v_bit_label_text');
-        if (slider) {
-            slider.value = String(Math.max(500, Math.min(25000, Math.round(autoQualityLastVideoKbps / 500) * 500)));
-            if (val) val.innerText = slider.value + 'k';
-            if (label) label.textContent = 'Max Dynamic Bitrate: ' + slider.value + 'k';
+    }
+
+    _syncManualRateBadges();
+    updateAutoQualityWaveState();
+    updateAutoQualityReadout();
+    if (!skipSave && typeof saveAllSettings === 'function') {
+        try { saveAllSettings(); } catch (e) {}
+    }
+}
+
+function _syncManualRateBadges() {
+    const sizeActive = (manualRateSource === 'size');
+    const sizeBadge = document.getElementById('manualSizeActiveBadge');
+    const bitBadge = document.getElementById('manualBitrateActiveBadge');
+    const body = document.getElementById('autoQualityBody');
+    if (sizeBadge) sizeBadge.style.display = sizeActive ? 'inline' : 'none';
+    if (bitBadge) bitBadge.style.display = sizeActive ? 'none' : 'inline';
+    if (body) body.classList.toggle('auto-quality-disabled', !sizeActive);
+}
+
+// Legacy compatibility bridge (called by bitrate_wave.js, settings.js, etc.):
+// setAutoQualityEnabled(true)  -> size-target active (or Auto if in auto mode)
+// setAutoQualityEnabled(false) -> switches into Manual mode with bitrate/wave active
+function setAutoQualityEnabled(on, skipSave) {
+    if (on) {
+        manualRateSource = 'size';
+        const env = document.getElementById('vid_bitrate_envelope');
+        if (env && env.value) {
+            if (typeof clearBitrateWave === 'function') clearBitrateWave();
+            else env.value = '';
+        }
+        _syncManualRateBadges();
+    } else {
+        vidQualityMode = 'manual';
+        manualRateSource = 'bitrate';
+        setQualityMode('manual', true);
+        if (autoQualityLastVideoKbps > 0) {
+            const slider = document.getElementById('v_bit_slider');
+            const val = document.getElementById('v_bit_val');
+            const label = document.getElementById('v_bit_label_text');
+            if (slider) {
+                slider.value = String(Math.max(500, Math.min(25000, Math.round(autoQualityLastVideoKbps / 500) * 500)));
+                if (val) val.innerText = slider.value + 'k';
+                if (label) label.textContent = 'Max Dynamic Bitrate: ' + slider.value + 'k';
+            }
         }
     }
 
@@ -72,11 +125,33 @@ function setAutoQualityEnabled(on, skipSave) {
     }
 }
 
+function onManualBitrateInput() {
+    const slider = document.getElementById('v_bit_slider');
+    const val = document.getElementById('v_bit_val');
+    if (slider && val) val.innerText = slider.value + 'k';
+    if (vidQualityMode === 'manual') {
+        manualRateSource = 'bitrate';
+        _syncManualRateBadges();
+        updateAutoQualityWaveState();
+        updateAutoQualityReadout();
+    }
+}
+
 function onAutoQualityPct(val, skipSave) {
     const v = parseInt(val, 10);
     const pct = isFinite(v) ? v : 0;
     const el = document.getElementById('autoQualityPctVal');
     if (el) el.textContent = (pct > 0 ? '+' : '') + pct + '%';
+    if (vidQualityMode === 'manual') {
+        manualRateSource = 'size';
+        const env = document.getElementById('vid_bitrate_envelope');
+        if (env && env.value) {
+            if (typeof clearBitrateWave === 'function') clearBitrateWave();
+            else env.value = '';
+        }
+        _syncManualRateBadges();
+        updateAutoQualityWaveState();
+    }
     updateAutoQualityReadout();
     if (!skipSave && typeof saveAllSettings === 'function') {
         try { saveAllSettings(); } catch (e) {}
@@ -152,6 +227,7 @@ function autoQualityComputePlan() {
 
 function updateAutoQualityReadout() {
     const readout = document.getElementById('autoQualityReadout');
+    const autoReadout = document.getElementById('autoModeReadout');
     const targetVal = document.getElementById('autoQualityTargetVal');
     const label = document.getElementById('v_bit_label_text');
     const plan = autoQualityComputePlan();
@@ -161,8 +237,16 @@ function updateAutoQualityReadout() {
             readout.innerHTML = 'Select a video to see the size target.';
             readout.classList.remove('auto-quality-warn');
         }
+        if (autoReadout) {
+            autoReadout.textContent = 'Select a video to see the auto estimate.';
+            autoReadout.classList.remove('auto-quality-warn');
+        }
         if (targetVal) targetVal.textContent = '—';
-        if (label && autoQualityIsEnabled()) label.textContent = 'Bitrate: set by Auto Quality';
+        if (label) {
+            label.textContent = (manualRateSource === 'size')
+                ? 'Max Dynamic Bitrate (inactive — Target Size % is active)'
+                : 'Max Dynamic Bitrate: ' + (document.getElementById('v_bit_slider') ? document.getElementById('v_bit_slider').value : '3000') + 'k';
+        }
         return;
     }
 
@@ -170,75 +254,54 @@ function updateAutoQualityReadout() {
     if (targetVal) {
         targetVal.textContent = autoQualityFormatBytes(plan.targetBytes);
     }
+    let txt = 'Input ' + autoQualityFormatBytes(plan.inputBytes)
+        + ' → target ' + autoQualityFormatBytes(plan.targetBytes)
+        + ' → ≈' + plan.videoKbps + 'k video + ' + plan.audioKbps + 'k audio';
+    if (plan.clamped === 'max') {
+        txt += ' · clamped to the 25 Mbps encoder ceiling';
+    } else if (plan.clamped === 'min') {
+        txt += ' · clamped to the 100 kbps floor';
+    }
     if (readout) {
-        let txt = 'Input ' + autoQualityFormatBytes(plan.inputBytes)
-            + ' → target ' + autoQualityFormatBytes(plan.targetBytes)
-            + ' → ≈' + plan.videoKbps + 'k video + ' + plan.audioKbps + 'k audio';
-        if (plan.clamped === 'max') {
-            txt += ' · clamped to the 25 Mbps encoder ceiling';
-            readout.classList.add('auto-quality-warn');
-        } else if (plan.clamped === 'min') {
-            txt += ' · clamped to the 100 kbps floor';
-            readout.classList.add('auto-quality-warn');
-        } else {
-            readout.classList.remove('auto-quality-warn');
-        }
         readout.textContent = txt;
+        readout.classList.toggle('auto-quality-warn', !!plan.clamped);
+    }
+    if (autoReadout) {
+        autoReadout.textContent = txt;
+        autoReadout.classList.toggle('auto-quality-warn', !!plan.clamped);
     }
     if (label) {
-        label.textContent = autoQualityIsEnabled()
-            ? 'Bitrate: ≈' + plan.videoKbps + 'k (Auto Quality)'
+        label.textContent = (manualRateSource === 'size')
+            ? 'Max Dynamic Bitrate: ≈' + plan.videoKbps + 'k (Target Size % active)'
             : 'Max Dynamic Bitrate: ' + (document.getElementById('v_bit_slider') ? document.getElementById('v_bit_slider').value : '3000') + 'k';
     }
 }
 
 // ── Wave interaction ────────────────────────────────────────────────────────
 
-// The wave and the size target both own the bitrate, so only one of them
-// can be active. The Extended tab shows which one is in charge.
+// In Manual mode, wave/bitrate and Target Size (%) are mutually exclusive.
 function updateAutoQualityWaveState() {
     const btn = document.getElementById('bitrateWaveBtn');
     const hint = document.getElementById('autoQualityWaveHint');
     const env = document.getElementById('vid_bitrate_envelope');
     const hasWave = !!(env && env.value);
-    const auto = autoQualityIsEnabled();
     if (btn) {
-        btn.disabled = auto;
-        btn.style.opacity = auto ? '0.45' : '1';
-        btn.title = auto
-            ? 'A wave replaces the Auto Quality size target — turn Auto Quality off to shape a wave.'
-            : 'Shape the dynamic bitrate as a wave: drag timeline points, shift everything with the master slider';
+        btn.disabled = false;
+        btn.style.opacity = '1';
+        btn.title = 'Shape the dynamic bitrate as a wave: drag timeline points, shift everything with the master slider';
     }
     if (hint) {
-        if (auto && hasWave) {
-            hint.textContent = 'Auto Quality drives the bitrate — the wave is ignored until you turn it off.';
-            hint.classList.add('auto-quality-warn');
-        } else if (auto) {
-            hint.textContent = 'Auto Quality drives the bitrate.';
+        if (hasWave) {
+            hint.textContent = 'The wave drives the bitrate (Target Size % paused).';
             hint.classList.remove('auto-quality-warn');
-        } else if (hasWave) {
-            hint.textContent = 'The wave drives the bitrate.';
+        } else if (manualRateSource === 'size') {
+            hint.textContent = 'Target Size (%) is active — opening and applying a wave switches to Bitrate/Wave.';
             hint.classList.remove('auto-quality-warn');
         } else {
-            hint.textContent = '';
+            hint.textContent = 'Manual bitrate slider drives the encode.';
             hint.classList.remove('auto-quality-warn');
         }
     }
-}
-
-// ── Basic / Extended sub-tabs ───────────────────────────────────────────────
-
-function switchVidQualityTab(which) {
-    const extended = (which === 'extended');
-    const basicBtn = document.getElementById('vidQualityTabBasic');
-    const extBtn = document.getElementById('vidQualityTabExtended');
-    const basicPane = document.getElementById('vidQualityPaneBasic');
-    const extPane = document.getElementById('vidQualityPaneExtended');
-    if (basicBtn) basicBtn.classList.toggle('active', !extended);
-    if (extBtn) extBtn.classList.toggle('active', extended);
-    if (basicPane) basicPane.classList.toggle('hidden', extended);
-    if (extPane) extPane.classList.toggle('hidden', !extended);
-    if (extended) updateAutoQualityWaveState();
 }
 
 // ── Boot ────────────────────────────────────────────────────────────────────
@@ -251,5 +314,5 @@ document.addEventListener('DOMContentLoaded', () => {
         const label = document.getElementById('autoQualityPctVal');
         if (label) label.textContent = (pct > 0 ? '+' : '') + pct + '%';
     }
-    setAutoQualityEnabled(autoQualityIsEnabled());
+    setQualityMode(getQualityMode(), true);
 });

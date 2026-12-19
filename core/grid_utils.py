@@ -106,6 +106,54 @@ def get_blocks(w, h, cols, rows):
             blocks.append((x1, y1, x2, y2))
     return blocks
 
+
+SUPPORTED_GRID_ALIGNS = (8, 16, 32)
+
+
+def parse_grid_align(value):
+    """Parse macroblock grid alignment ('off'/0 or 8/16/32). Returns 0 when off."""
+    if value is None or value is False:
+        return 0
+    s = str(value).strip().lower()
+    if s in ('', 'off', 'false', '0', 'none'):
+        return 0
+    try:
+        n = int(s)
+        return n if n in SUPPORTED_GRID_ALIGNS else 0
+    except ValueError:
+        return 0
+
+
+def get_aligned_blocks(w, h, cols, rows, align=16):
+    """Build uniform (x1, y1, x2, y2) blocks whose dimensions are multiples of `align`.
+
+    Every block has the exact same (bw, bh) so permutation never triggers cv2.resize.
+    Any non-multiple remainder strip on the right/bottom edge is left outside the
+    block list (unscrambled) rather than stretched or misaligned across macroblocks.
+    """
+    align = parse_grid_align(align)
+    if align <= 0 or w < align or h < align:
+        return get_blocks(w, h, cols, rows)
+
+    avail_w_units = w // align
+    avail_h_units = h // align
+    eff_cols = max(1, min(int(cols), avail_w_units))
+    eff_rows = max(1, min(int(rows), avail_h_units))
+    bw = (avail_w_units // eff_cols) * align
+    bh = (avail_h_units // eff_rows) * align
+    if bw <= 0 or bh <= 0:
+        return get_blocks(w, h, cols, rows)
+
+    blocks = []
+    for r in range(eff_rows):
+        y1 = r * bh
+        y2 = y1 + bh
+        for c in range(eff_cols):
+            x1 = c * bw
+            x2 = x1 + bw
+            blocks.append((x1, y1, x2, y2))
+    return blocks
+
 def get_outer_blocks(cols, rows, out_w, out_h, center_size='1/4'):
     cols_inner, rows_inner = center_inner_grid(cols, rows, center_size)
     
@@ -181,4 +229,54 @@ def get_roi_blocks(w, h, roi, cols, rows, invert=False):
             if not (rx1 <= cx < rx2 and ry1 <= cy < ry2):
                 outer_blocks.append((bx1, by1, bx2, by2))
         return outer_blocks
+
+
+SUPPORTED_GUARD_BANDS = (1, 2, 4)
+
+
+def parse_guard_band(value):
+    """Parse tile guard-band padding ('off'/0 or 1/2/4 px per side). Returns 0 when off."""
+    if value is None or value is False:
+        return 0
+    s = str(value).strip().lower()
+    if s in ('', 'off', 'false', '0', 'none'):
+        return 0
+    try:
+        n = int(s)
+        return n if n in SUPPORTED_GUARD_BANDS else 0
+    except ValueError:
+        return 0
+
+
+def guard_band_frame_size(w, h, cols, rows, pad):
+    """Return (w_enc, h_enc) after adding a `pad` px guard band around each cell."""
+    if pad <= 0:
+        return w, h
+    return w + 2 * pad * int(cols), h + 2 * pad * int(rows)
+
+
+def guard_band_orig_size(w_enc, h_enc, cols, rows, pad):
+    """Recover original (w, h) from an encrypted guard-band frame size."""
+    if pad <= 0:
+        return w_enc, h_enc
+    w = int(w_enc) - 2 * pad * int(cols)
+    h = int(h_enc) - 2 * pad * int(rows)
+    if w < 2 or h < 2:
+        raise ValueError(
+            f"Encrypted frame {w_enc}x{h_enc} is too small for guard_band={pad} with grid {cols}x{rows}"
+        )
+    return w, h
+
+
+def expand_blocks_with_guard_band(blocks, cols, pad):
+    """Expand each (x1, y1, x2, y2) block by `pad` px on all 4 sides in a `cols`-wide grid."""
+    if pad <= 0:
+        return list(blocks)
+    step = 2 * pad
+    expanded = []
+    for idx, (x1, y1, x2, y2) in enumerate(blocks):
+        c = idx % cols
+        r = idx // cols
+        expanded.append((x1 + c * step, y1 + r * step, x2 + (c + 1) * step, y2 + (r + 1) * step))
+    return expanded
 

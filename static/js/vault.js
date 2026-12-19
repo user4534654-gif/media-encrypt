@@ -1,3 +1,24 @@
+function vaultHtml(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function vaultJsArg(s) {
+    // Safe inside a single-quoted JS string in a double-quoted HTML attribute.
+    return String(s == null ? '' : s)
+        .replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+}
+
+function vaultServeUrl(folder, filename) {
+    // Query parameters keep a leading '#' in filenames intact through tunnel
+    // proxies, which may decode %23 in the path and truncate it.
+    return `/api/vault/serve?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(filename)}`;
+}
+
+function vaultDownloadUrl(folder, filename) {
+    return `/api/vault/download?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(filename)}`;
+}
+
 async function loadVault() {
     const res = await fetch(`/api/vault?folder=${activeFolder}`);
     const data = await res.json();
@@ -17,12 +38,12 @@ async function loadVault() {
         
         let preview = '';
         if (isImage) {
-            preview = `<img src="/vault/${activeFolder}/${encodeURIComponent(f)}" style="width: 100px; height: 75px; object-fit: cover; border-radius: 6px; border: 1px solid #c8c7cc; margin-bottom: 5px;" alt="Image preview">`;
+            preview = `<img src="${vaultServeUrl(activeFolder, f)}" style="width: 100px; height: 75px; object-fit: cover; border-radius: 6px; border: 1px solid #c8c7cc; margin-bottom: 5px;" alt="Image preview">`;
         } else if (isVideo) {
             preview = `
                 <div style="width: 100px; height: 75px; position: relative; border-radius: 6px; border: 1px solid #c8c7cc; overflow: hidden; margin-bottom: 5px; background: rgba(0,0,0,0.05); display: flex; align-items: center; justify-content: center;">
                     <div class="video-fallback" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-size: 2.2em; z-index: 1;">🎬</div>
-                    <video src="/vault/${activeFolder}/${encodeURIComponent(f)}#t=0.1" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; display: none;" preload="metadata" muted onloadedmetadata="this.style.display='block';" onerror="this.style.display='none';"></video>
+                    <video src="${vaultServeUrl(activeFolder, f)}#t=0.1" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; display: none;" preload="metadata" muted onloadedmetadata="this.style.display='block';" onerror="this.style.display='none';"></video>
                 </div>
             `;
         } else if (isAudio) {
@@ -34,13 +55,16 @@ async function loadVault() {
         grid.innerHTML += `
             <div class="vault-item">
                 <div style="width: 100%; display: flex; justify-content: center; align-items: center;">${preview}</div>
-                <span title="${f}">${f}</span>
+                <span title="${vaultHtml(f)}">${vaultHtml(f)}</span>
                 <div class="vault-actions" style="display: flex; flex-direction: column; gap: 4px; width: 100%;">
                     <div style="display: flex; gap: 4px; width: 100%;">
-                        <button class="vault-btn" style="flex: 1;" onclick="viewMedia('${activeFolder}', '${f}')">View</button>
-                        <button class="vault-btn" style="flex: 1; background: linear-gradient(to bottom, #9eb0c0 0%, #304f69 100%); color: #fff; border-color: #1a3348;" onclick="openMedia('${activeFolder}', '${f}')">Open</button>
+                        <button class="vault-btn" style="flex: 1;" onclick="viewMedia('${vaultJsArg(activeFolder)}', '${vaultJsArg(f)}')">View</button>
+                        <button class="vault-btn" style="flex: 1; background: linear-gradient(to bottom, #9eb0c0 0%, #304f69 100%); color: #fff; border-color: #1a3348;" onclick="openMedia('${vaultJsArg(activeFolder)}', '${vaultJsArg(f)}')">Open</button>
                     </div>
-                    <button class="vault-btn delete" style="width: 100%;" onclick="deleteMedia('${activeFolder}', '${f}')">Delete</button>
+                    <div style="display: flex; gap: 4px; width: 100%;">
+                        <a href="${vaultDownloadUrl(activeFolder, f)}" download="${vaultHtml(f)}" class="vault-btn" style="flex: 1; text-decoration: none; text-align: center; line-height: 18px;">Download</a>
+                        <button class="vault-btn delete" style="flex: 1;" onclick="deleteMedia('${vaultJsArg(activeFolder)}', '${vaultJsArg(f)}')">Delete</button>
+                    </div>
                 </div>
             </div>
         `;
@@ -65,7 +89,8 @@ async function openMedia(folder, filename) {
 
 function viewMedia(folder, filename) {
     const ext = filename.split('.').pop().toLowerCase();
-    const url = `/vault/${folder}/${encodeURIComponent(filename)}`;
+    const url = vaultServeUrl(folder, filename);
+    const downloadUrl = vaultDownloadUrl(folder, filename);
     let content = '';
     
     if (['mp4', 'webm', 'ogg', 'mov', 'mkv', 'avi', 'm4v', '3gp'].includes(ext)) {
@@ -75,7 +100,10 @@ function viewMedia(folder, filename) {
                 <video controls autoplay style="max-width:85vw; max-height:75vh; border-radius:4px; outline:none;">
                     <source src="${url}" type="${mimeType}">
                 </video>
-                <button class="ios-btn-small" style="max-width: 200px;" onclick="openMedia('${folder}', '${filename}')">📺 Open in System Player</button>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
+                    <button class="ios-btn-small" style="max-width: 200px;" onclick="openMedia('${vaultJsArg(folder)}', '${vaultJsArg(filename)}')">📺 Open in System Player</button>
+                    <a href="${downloadUrl}" download="${vaultHtml(filename)}" class="ios-btn-small" style="text-decoration: none; line-height: 14px;">⬇️ Download</a>
+                </div>
             </div>
         `;
     } else if (['mp3', 'wav', 'flac', 'm4a'].includes(ext)) {
@@ -84,14 +112,16 @@ function viewMedia(folder, filename) {
                 <div style="font-size:4em; margin-bottom:20px;">🎵</div>
                 <audio src="${url}" controls autoplay style="outline:none; margin-bottom: 15px;"></audio>
                 <div>
-                    <button class="ios-btn-small" onclick="openMedia('${folder}', '${filename}')">🔊 Open in System Player</button>
+                    <button class="ios-btn-small" onclick="openMedia('${vaultJsArg(folder)}', '${vaultJsArg(filename)}')">🔊 Open in System Player</button>
+                    <a href="${downloadUrl}" download="${vaultHtml(filename)}" class="ios-btn-small" style="text-decoration: none; line-height: 14px;">⬇️ Download</a>
                 </div>
             </div>`;
     } else if (['jpg', 'jpeg', 'png', 'bmp', 'gif', 'webp', 'avif'].includes(ext)) {
         content = `
             <div style="display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px;">
                 <img src="${url}" style="max-width:85vw; max-height:75vh; border-radius:4px; box-shadow: 0 4px 20px rgba(0,0,0,0.8);">
-                <button class="ios-btn-small" style="max-width: 200px;" onclick="openMedia('${folder}', '${filename}')">🖼️ Open in System Viewer</button>
+                <button class="ios-btn-small" style="max-width: 200px;" onclick="openMedia('${vaultJsArg(folder)}', '${vaultJsArg(filename)}')">🖼️ Open in System Viewer</button>
+                <a href="${downloadUrl}" download="${vaultHtml(filename)}" class="ios-btn-small" style="text-decoration: none; line-height: 14px;">⬇️ Download</a>
             </div>
         `;
     } else {
@@ -100,8 +130,8 @@ function viewMedia(folder, filename) {
                 <div style="font-size:3em; margin-bottom:15px;">⚠️</div>
                 <p style="font-weight: bold; margin-bottom: 15px;">Browser playback not supported for .${ext} files.</p>
                 <div style="display:flex; gap:10px; justify-content:center;">
-                    <button class="ios-btn-small" onclick="openMedia('${folder}', '${filename}')">Open in System Player</button>
-                    <a href="${url}" download class="ios-btn-small" style="text-decoration:none; line-height:14px; background:linear-gradient(to bottom, #ffffff 0%, #c8c8c8 100%); color:#333; border-color:#a0a0a0;">Download</a>
+                    <button class="ios-btn-small" onclick="openMedia('${vaultJsArg(folder)}', '${vaultJsArg(filename)}')">Open in System Player</button>
+                    <a href="${downloadUrl}" download="${vaultHtml(filename)}" class="ios-btn-small" style="text-decoration:none; line-height:14px; background:linear-gradient(to bottom, #ffffff 0%, #c8c8c8 100%); color:#333; border-color:#a0a0a0;">Download</a>
                 </div>
             </div>`;
     }
@@ -159,7 +189,31 @@ function closeViewer() {
 
 async function deleteMedia(folder, filename) {
     if (!confirm(`Are you sure you want to delete ${filename}?`)) return;
-    await fetch(`/api/vault/${folder}/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+    // POST with a JSON body keeps the whole filename intact: tunnel proxies
+    // may decode %23 in a URL path to '#', truncating names that start with it.
+    // Some proxies also drop non-GET/POST methods, so DELETE is only a fallback.
+    try {
+        let res = await fetch('/api/vault/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder: folder, filename: filename })
+        });
+        if (res.status === 404 || res.status === 405) {
+            res = await fetch(`/api/vault/${encodeURIComponent(folder)}/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+        }
+        if (!res.ok) {
+            alert(`Delete failed (HTTP ${res.status}). The file was not removed.`);
+            return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (data.error) {
+            alert(`Delete failed: ${data.error}`);
+            return;
+        }
+    } catch (err) {
+        alert(`Delete failed: ${err.message || err}`);
+        return;
+    }
     loadVault();
 }
 
@@ -297,7 +351,7 @@ async function selectVaultFileDirectly(filename, mediaType, isCenter, folder = '
     try {
         const res = await fetch(`/api/vault_file_info?filename=${encodeURIComponent(filename)}&folder=${folder}`);
         const data = await res.json();
-        const fileUrl = data.url || `/vault/${folder}/${encodeURIComponent(filename)}`;
+        const fileUrl = data.url || vaultServeUrl(folder, filename);
 
         if (mediaType === 'video') {
             if (isCenter) {

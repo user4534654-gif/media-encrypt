@@ -3,8 +3,8 @@ import time
 import secrets
 import threading
 import traceback
-from core.crypto import clean_key, hash_str, compress_key, decompress_key, generate_qr_code
-from core.grid_utils import format_center_key
+from core.crypto import clean_key, hash_str, compress_key, decompress_key, generate_qr_code, normalize_color_invert
+from core.grid_utils import format_center_key, parse_grid_align, parse_guard_band
 from core.pipeline import process_media
 from core.metadata_prober import probe_media_file, is_image_filename, IMAGE_EXTENSIONS, writable_image_ext
 from core.logger import LiveDebugger
@@ -318,8 +318,19 @@ class JobManager:
                         'cols': int(form_data.get('cols', 10)) if form_data.get('cols') and str(form_data.get('cols')).isdigit() else 10,
                         'rows': int(form_data.get('rows', 10)) if form_data.get('rows') and str(form_data.get('rows')).isdigit() else 10,
                         'export_svg': form_data.get('export_svg') in [True, 'true', 'True', '1', None],
-                        'export_timeline': form_data.get('export_timeline') in [True, 'true', 'True', '1', None]
+                        'export_timeline': form_data.get('export_timeline') in [True, 'true', 'True', '1', None],
+                        # The encoder compares this to the literal 'on' (same
+                        # convention as the legacy /api/process route).
+                        'scramble_tune': form_data.get('scramble_tune', 'off'),
+                        'grid_align': form_data.get('grid_align', 'off'),
+                        'guard_band': parse_guard_band(form_data.get('guard_band', 'off')),
+                        'color_invert': normalize_color_invert(form_data.get('color_invert', 'off')),
                     })
+                    if options.get('video_encrypt_mode') == 'packed':
+                        # Packed: composite only — cover audio passes through
+                        # untouched and the key must not carry an |a tag the
+                        # packed decrypt (inner video only) cannot honor.
+                        options['process_audio'] = False
 
                     # Parse patch intervals if provided
                     raw_patch = form_data.get('patch_intervals')
@@ -483,14 +494,29 @@ class JobManager:
                             if not options.get('track_r_enc', True):
                                 spatial_tag += "|car0"
 
+                    _ga = parse_grid_align(options.get('grid_align'))
+                    _ga_tag = (
+                        f"|ga_{_ga}"
+                        if (_ga > 0 and options.get('process_video') and not options.get('center')
+                            and not options.get('patch_roi') and not options.get('patch_segments'))
+                        else ""
+                    )
+
+                    _gb = parse_guard_band(options.get('guard_band'))
+                    _gb_tag = f"|gb_{_gb}" if (_gb > 0 and options.get('process_video')) else ""
+                    _ci = normalize_color_invert(options.get('color_invert'))
+                    _ci_tag = "|ci_all" if (_ci == 'full' and options.get('process_video')) else ("|ci_blk" if (_ci == 'blocks' and options.get('process_video')) else "")
+
                     if options['process_video'] and options['process_audio']:
-                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}"
+                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}{_ga_tag}{_gb_tag}{_ci_tag}"
                         if options.get('center'):
                             key += format_center_key(options.get('center_size', '1/4'))
                         if options['video_encrypt_mode'] == 'center':
                             key += "|em_cnt"
                         elif options['video_encrypt_mode'] == 'both':
                             key += "|em_both"
+                        elif options['video_encrypt_mode'] == 'packed':
+                            key += "|em_pack"
                         key += "|a"
                         key += f"|{method_tag}"
                         key += f"|as_{options['aud_splits']}"
@@ -515,13 +541,15 @@ class JobManager:
                         elif options['aud_track'] == 'right':
                             key += "|at_r"
                     else:
-                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}"
+                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}{_ga_tag}{_gb_tag}{_ci_tag}"
                         if options.get('center'):
                             key += format_center_key(options.get('center_size', '1/4'))
                         if options['video_encrypt_mode'] == 'center':
                             key += "|em_cnt"
                         elif options['video_encrypt_mode'] == 'both':
                             key += "|em_both"
+                        elif options['video_encrypt_mode'] == 'packed':
+                            key += "|em_pack"
 
                     out_path = os.path.join(self.encrypted_folder, f"locked_{base_name}{out_ext}")
                     LiveDebugger.log("Start Process", f"Encrypting '{display_name}' -> '{out_path}' | Key: '{key}'", level="INFO", module="JOB")
@@ -662,6 +690,8 @@ class JobManager:
                                 options['video_encrypt_mode'] = 'center'
                             elif part == 'em_both':
                                 options['video_encrypt_mode'] = 'both'
+                            elif part == 'em_pack':
+                                options['video_encrypt_mode'] = 'packed'
                             elif part == 'at_l':
                                 options['aud_track'] = 'left'
                             elif part == 'at_r':
@@ -741,6 +771,14 @@ class JobManager:
                                 options['has_custom_audio'] = True
                                 options['custom_audio_r_enc'] = False
                                 options['track_r_enc'] = False
+                            elif part.startswith('ga_'):
+                                options['grid_align'] = part[3:]
+                            elif part.startswith('gb_'):
+                                options['guard_band'] = parse_guard_band(part[3:])
+                            elif part == 'ci_all':
+                                options['color_invert'] = 'full'
+                            elif part == 'ci_blk':
+                                options['color_invert'] = 'blocks'
 
                     out_path = os.path.join(self.decrypted_folder, f"restored_{base_name}{out_ext}")
                     LiveDebugger.log("Start Process", f"Decrypting '{display_name}' -> '{out_path}' | Key: '{raw_key}'", level="INFO", module="JOB")

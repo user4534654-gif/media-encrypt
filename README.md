@@ -6,6 +6,8 @@
 
 Welcome to **Media-Encrypt Studio**! This tool uses visual matrix scrambling and audio ring-modulation to completely encrypt your videos, images, and audio files locally. Features include custom grid size scrambling, center media overlay, advanced audio scramblers, and auto-generated SVG sequence numbered grids.
 
+In **Center Video** mode, the **Packed** encryption target pastes an already-encrypted video into the center of a plain cover video untouched by this job; decrypting a packed file gives back just that inner video, zoomed to full frame. Spatial zones support **inverted** encryption (everything *outside* the marker box is scrambled, the inside stays clean), including coordinate-free optical-marker keys (`|opt_out_inv`). Downscaling to a smaller output resolution now uses anti-aliased area averaging, so a same-size 720p output no longer wastes its bitrate on aliased noise.
+
 ### ⚡ Auto Quality (target output size)
 
 The **Video Quality & Format Settings** panel opens with an **Auto Quality** switch and a single slider: how much bigger (or smaller) the finished video should be than the source file (`-50% … +100%`, `0%` = the same size, `+20%` = 20% bigger). Everything else is derived from it:
@@ -16,6 +18,13 @@ The **Video Quality & Format Settings** panel opens with an **Auto Quality** swi
 - in Center mode the pasted video sets a quality floor, so the result can come out larger than the target.
 
 Turn the switch off to drive the bitrate by hand. The 🌊 Dynamic Bitrate Wave (and the other encoder-level knobs) live in the **Extended** tab.
+
+### 🖥️ Headless CLI
+
+No UI needed: `python main.py --headless encrypt clip.mp4 --cols 8 --rows 8 --seed 42`.
+The CLI reuses the same processing pipeline and routes as the web interface, supports
+every UI option via flags or a `--config` JSON job, and prints the full key to stdout.
+See [docs/HEADLESS_CLI.md](docs/HEADLESS_CLI.md) for commands, examples and exit codes.
 
 ---
 

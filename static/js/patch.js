@@ -1140,3 +1140,18 @@ function setupImgPatchBoxInteractions() {
     box.addEventListener('pointerup', endImgInteraction);
     box.addEventListener('pointercancel', endImgInteraction);
 }
+
+// Zone badge reflects the invert toggle: inside-encrypted vs outside-encrypted.
+function syncPatchRegionBadge() {
+    const badge = document.getElementById('patchRegionBadge');
+    const inv = document.getElementById('patchRoiInvert');
+    if (!badge || !inv) return;
+    badge.textContent = inv.checked ? '🔓 OUTSIDE ENCRYPTED · INSIDE CLEAN' : '🔒 ENCRYPT ZONE';
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    syncPatchRegionBadge();
+    // Settings restore sets the checkbox without firing onchange.
+    const inv = document.getElementById('patchRoiInvert');
+    if (inv) inv.addEventListener('change', syncPatchRegionBadge);
+});

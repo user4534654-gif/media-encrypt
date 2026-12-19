@@ -34,6 +34,16 @@ function setRatio(w, h) {
     const resHEl = document.getElementById('resH');
     if (resWEl) resWEl.placeholder = w + " (Orig)";
     if (resHEl) resHEl.placeholder = h + " (Orig)";
+    const lockEl = document.getElementById('aspectLock');
+    if (lockEl && lockEl.checked && resWEl && resWEl.value && resHEl) {
+        resHEl.value = evenDimension(resWEl.value / origRatio);
+    }
+}
+
+// Video encoders (H.264 and most 4:2:0 codecs) reject odd dimensions.
+// Keep the aspect-locked companion field even so the derived size is usable.
+function evenDimension(v) {
+    return Math.max(2, Math.floor(v / 2) * 2);
 }
 
 const resWInput = document.getElementById('resW');
@@ -42,7 +52,7 @@ if (resWInput) {
     resWInput.addEventListener('input', function() {
         if (document.getElementById('aspectLock').checked && this.value) {
             const hInput = document.getElementById('resH');
-            if (hInput) hInput.value = Math.round(this.value / origRatio);
+            if (hInput) hInput.value = evenDimension(this.value / origRatio);
         }
     });
 }
@@ -50,7 +60,15 @@ if (resHInput) {
     resHInput.addEventListener('input', function() {
         if (document.getElementById('aspectLock').checked && this.value) {
             const wInput = document.getElementById('resW');
-            if (wInput) wInput.value = Math.round(this.value * origRatio);
+            if (wInput) wInput.value = evenDimension(this.value * origRatio);
+        }
+    });
+}
+const aspectLockEl = document.getElementById('aspectLock');
+if (aspectLockEl) {
+    aspectLockEl.addEventListener('change', function() {
+        if (this.checked && resWInput && resWInput.value && resHInput) {
+            resHInput.value = evenDimension(resWInput.value / origRatio);
         }
     });
 }

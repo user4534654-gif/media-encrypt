@@ -186,6 +186,15 @@
                 <input type="number" id="img_rows" value="10" min="2" class="ios-input">
             </div>
         </div>
+        <div class="ios-group-row" style="border-top: 1px solid #e0e0e0;">
+            <label class="ios-label">Tile Guard Band (Seam Protection)<span class="help-tip">❔<span class="tooltip-text">Adds a replicated edge border (1–4 px) around every block before saving and crops it out on decrypt, isolating JPEG/WebP seam ringing and chroma bleeding from the real block pixels.</span></span></label>
+            <select id="imgGuardBand" class="ios-select">
+                <option value="off" selected>Off</option>
+                <option value="1">1 px (Minimal)</option>
+                <option value="2">2 px (Recommended)</option>
+                <option value="4">4 px (Strong)</option>
+            </select>
+        </div>
         <div class="ios-group-row">
             <label class="ios-label">SID Seed (Blank = Random)<span class="help-tip">❔<span class="tooltip-text">A custom key, password, or string to lock/unlock your scrambled image blocks.</span></span></label>
             <input type="text" id="img_sid" placeholder="e.g. image123" class="ios-input">
@@ -207,6 +216,25 @@
             <label class="ios-switch-label">
                 <input type="checkbox" id="imgGenerateQr">
             </label>
+        </div>
+        <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; display: flex; flex-direction: row; align-items: center; justify-content: space-between;">
+            <div>
+                <label class="ios-label" style="margin-bottom: 2px;">Advanced Settings<span class="help-tip">❔<span class="tooltip-text">Reveals extra experimental encryption options (such as Color Inversion) that are hidden in standard mode.</span></span></label>
+                <span style="font-size: 11px; color: #888;">Extra visual cipher options</span>
+            </div>
+            <label class="ios-switch-label">
+                <input type="checkbox" id="imgAdvancedToggle" onchange="if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('img', this.checked)">
+            </label>
+        </div>
+        <div id="imgAdvancedSection" class="hidden" style="border-top: 1px solid #e0e0e0;">
+            <div class="ios-group-row">
+                <label class="ios-label">Color Inversion<span class="help-tip">❔<span class="tooltip-text">Off: normal colors.<br><br>Full Frame: inverts all colors (255 - RGB) in the encrypted area.<br><br>Random Blocks (50/50): each block has a 50/50 pseudo-random chance of being color-inverted, seeded from your SID key.</span></span></label>
+                <select id="imgColorInvert" class="ios-select">
+                    <option value="off" selected>Off</option>
+                    <option value="full">Full Frame (Invert all colors)</option>
+                    <option value="blocks">Random Blocks (50/50 by seed)</option>
+                </select>
+            </div>
         </div>
     </div>
 

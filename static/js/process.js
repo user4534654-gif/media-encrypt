@@ -201,6 +201,13 @@ async function startBatch(action) {
             fd.append('vid_preset', document.getElementById('v_preset').value);
             const scrambleTuneEl = document.getElementById('scrambleTune');
             fd.append('scramble_tune', scrambleTuneEl && scrambleTuneEl.checked ? 'on' : 'off');
+            const gridAlignEl = document.getElementById('gridAlign');
+            fd.append('grid_align', gridAlignEl ? gridAlignEl.value : 'off');
+            const vidGuardBandEl = document.getElementById('vidGuardBand');
+            fd.append('guard_band', vidGuardBandEl ? vidGuardBandEl.value : 'off');
+            const vidAdvEl = document.getElementById('vidAdvancedToggle');
+            const vidCiEl = document.getElementById('vidColorInvert');
+            fd.append('color_invert', (vidAdvEl && vidAdvEl.checked && vidCiEl) ? vidCiEl.value : 'off');
             const aSrAuto = document.getElementById('a_sr_auto') ? document.getElementById('a_sr_auto').checked : true;
             fd.append('aud_sr', aSrAuto ? 'auto' : document.getElementById('a_sr_slider').value);
             fd.append('aud_codec', document.getElementById('a_codec').value);
@@ -317,6 +324,11 @@ async function startBatch(action) {
             fd.append('export_svg', devMode && document.getElementById('imgExportSvg').checked);
             fd.append('save_key_file', document.getElementById('imgSaveKeyFile') ? document.getElementById('imgSaveKeyFile').checked : true);
             fd.append('generate_qr', devMode && (document.getElementById('imgGenerateQr') ? document.getElementById('imgGenerateQr').checked : false));
+            const imgGuardBandEl = document.getElementById('imgGuardBand');
+            fd.append('guard_band', imgGuardBandEl ? imgGuardBandEl.value : 'off');
+            const imgAdvEl = document.getElementById('imgAdvancedToggle');
+            const imgCiEl = document.getElementById('imgColorInvert');
+            fd.append('color_invert', (imgAdvEl && imgAdvEl.checked && imgCiEl) ? imgCiEl.value : 'off');
             const enableZones = document.getElementById('imgEnableSpatialZones');
             if (enableZones && enableZones.checked) {
                 const x1 = parseFloat(document.getElementById('imgCoordX1').value) || 0.20;
@@ -576,6 +588,10 @@ async function cancelProcessing() {
     }
 }
 
+function keyHtml(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 function renderKeysOutput(keys) {
     const keysOut = document.getElementById('keysOutput');
     if (!keysOut || !keys || !keys.length) return;
@@ -595,18 +611,21 @@ function renderKeysOutput(keys) {
             : '';
 
         const qrBtn = qrFile ? `
-            <a href="/api/vault/download?folder=output&filename=${encodeURIComponent(qrFile)}" download="${qrFile}" class="ios-btn-small" style="text-decoration: none; padding: 2px 6px; font-size: 11px; margin: 0; background: #e8f5e9; color: #2e7d32; border: 1px solid #81c784; cursor: pointer; border-radius: 4px; font-weight: bold; display: inline-flex; align-items: center; gap: 2px;" title="Download Key QR Code">📱 QR</a>
+            <a href="/api/vault/download?folder=encrypted&filename=${encodeURIComponent(qrFile)}" download="${keyHtml(qrFile)}" class="ios-btn-small" style="text-decoration: none; padding: 2px 6px; font-size: 11px; margin: 0; background: #e8f5e9; color: #2e7d32; border: 1px solid #81c784; cursor: pointer; border-radius: 4px; font-weight: bold; display: inline-flex; align-items: center; gap: 2px;" title="Download Key QR Code">📱 QR</a>
         ` : '';
 
+        // Narrow screens used to clip the key and push the Copy button out of
+        // the row (overflow:hidden on a nowrap flex row). Wrap the row, let the
+        // key break across lines and keep the buttons on a full-width line.
         keysOut.innerHTML += `
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; background: rgba(0,0,0,0.03); padding: 5px 8px; border-radius: 6px; border: 1px solid #e1e4e8; min-width: 0; overflow: hidden; box-sizing: border-box;">
-                <span style="font-weight: 500; color: #333; font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; word-break: break-all; overflow-wrap: anywhere;" title="${itemName}">${itemName}</span>
-                <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+            <div class="key-row" data-key="${keyHtml(keyVal)}" style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; margin-bottom: 8px; background: rgba(0,0,0,0.03); padding: 6px 8px; border-radius: 6px; border: 1px solid #e1e4e8; box-sizing: border-box; max-width: 100%;">
+                <span style="font-weight: 500; color: #333; font-size: 12px; flex: 1 1 100%; min-width: 0; word-break: break-all; overflow-wrap: anywhere;" title="${keyHtml(itemName)}">${keyHtml(itemName)}</span>
+                <code title="${keyHtml(keyVal)}" style="flex: 1 1 100%; min-width: 0; display: block; background: #e1f5fe; color: #0288d1; padding: 4px 6px; border-radius: 4px; font-weight: bold; font-size: 12px; border: 1px dashed #0288d1; font-family: monospace; word-break: break-all; overflow-wrap: anywhere; white-space: normal; user-select: all; -webkit-user-select: all;">${keyHtml(keyVal)}</code>
+                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; min-width: 0;">
                     ${k85Badge}
-                    <code style="background: #e1f5fe; color: #0288d1; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 12px; border: 1px dashed #0288d1; font-family: monospace;">${keyVal}</code>
                     ${qrBtn}
-                    <button type="button" class="ios-btn-small" onclick="saveKeyToFile('${keyVal}', '${outFile}', this)" style="padding: 2px 6px; font-size: 11px; margin: 0; background: linear-gradient(to bottom, #ffffff 0%, #eaeaea 100%); cursor: pointer; border-radius: 4px; font-weight: bold; border: 1px solid #b0b0b0;">💾 Save</button>
-                    <button type="button" class="ios-btn-small" onclick="copyKeyToClipboard('${keyVal}', this)" style="padding: 2px 6px; font-size: 11px; margin: 0; background: linear-gradient(to bottom, #ffffff 0%, #eaeaea 100%); cursor: pointer; border-radius: 4px; font-weight: bold; border: 1px solid #b0b0b0;">📋 Copy</button>
+                    <button type="button" class="ios-btn-small" data-file="${keyHtml(outFile)}" onclick="saveKeyToFile(this.closest('.key-row').dataset.key, this.dataset.file, this)" style="padding: 2px 6px; font-size: 11px; margin: 0; background: linear-gradient(to bottom, #ffffff 0%, #eaeaea 100%); cursor: pointer; border-radius: 4px; font-weight: bold; border: 1px solid #b0b0b0;">💾 Save</button>
+                    <button type="button" class="ios-btn-small" onclick="copyKeyToClipboard(this.closest('.key-row').dataset.key, this)" style="padding: 2px 6px; font-size: 11px; margin: 0; background: linear-gradient(to bottom, #ffffff 0%, #eaeaea 100%); cursor: pointer; border-radius: 4px; font-weight: bold; border: 1px solid #b0b0b0;">📋 Copy</button>
                 </div>
             </div>
         `;
@@ -836,7 +855,7 @@ async function saveKeyToFile(key, filename, btn) {
 }
 
 function copyKeyToClipboard(text, btn) {
-    navigator.clipboard.writeText(text).then(() => {
+    const copied = () => {
         const originalText = btn.innerHTML;
         btn.innerHTML = "✅ Copied!";
         btn.style.color = "#34c759";
@@ -846,10 +865,35 @@ function copyKeyToClipboard(text, btn) {
             btn.style.color = "";
             btn.style.borderColor = "#b0b0b0";
         }, 1500);
-    }).catch(err => {
-        console.error('Failed to copy key: ', err);
-        alert('Failed to copy key to clipboard.');
-    });
+    };
+    const legacyCopy = () => {
+        // Mobile browsers often deny navigator.clipboard outside a secure
+        // context or without a user gesture; a temporary textarea still works.
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '0';
+        ta.style.left = '0';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        return ok;
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(copied).catch(() => {
+            if (legacyCopy()) copied();
+            else alert('Failed to copy key to clipboard. Select the key text and copy it manually.');
+        });
+    } else if (legacyCopy()) {
+        copied();
+    } else {
+        alert('Failed to copy key to clipboard. Select the key text and copy it manually.');
+    }
 }
 
 async function startBatchWithFormData(fd, action) {

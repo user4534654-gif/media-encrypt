@@ -1,9 +1,9 @@
 import cv2
 import numpy as np
 import os
-from core.crypto import seeded_shuffle, stamp_optical_markers, restore_optical_markers, detect_optical_markers, inpaint_optical_markers
+from core.crypto import seeded_shuffle, seeded_invert_mask, normalize_color_invert, pad_tile_guard_band, strip_tile_guard_band, stamp_optical_markers, restore_optical_markers, detect_optical_markers, inpaint_optical_markers
 from core.metadata_prober import writable_image_ext
-from core.grid_utils import find_best_grid, get_outer_blocks, get_blocks, get_roi_blocks, center_inner_grid
+from core.grid_utils import find_best_grid, get_outer_blocks, get_blocks, parse_guard_band, guard_band_frame_size, guard_band_orig_size, expand_blocks_with_guard_band, get_roi_blocks, center_inner_grid
 from core.logger import LiveDebugger
 
 def save_image(path, img):
@@ -150,6 +150,8 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
     target_w, target_h = options.get('target_w'), options.get('target_h')
     no_scale = options.get('no_scale', False)
     video_encrypt_mode = options.get('video_encrypt_mode', 'external') # 'external', 'center', 'both'
+    color_invert = normalize_color_invert(options.get('color_invert'))
+    guard_band = parse_guard_band(options.get('guard_band'))
 
     LiveDebugger.log("LOAD_IMAGE", f"Loading '{os.path.basename(input_path)}' | grid={cols}x{rows}, seed={seed}, reverse={reverse}", level="DEBUG", module="IMAGE")
 
@@ -170,13 +172,30 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
             canvas[cy:cy+copy_h, cx:cx+copy_w] = img[fy:fy+copy_h, fx:fx+copy_w]
             img = canvas
         else:
-            img = cv2.resize(img, (target_w, target_h))
+            # INTER_AREA when shrinking (anti-aliased); INTER_LINEAR sampling
+            # aliases fine detail into noise the encoder cannot afford.
+            _interp = cv2.INTER_AREA if (target_w < img.shape[1] or target_h < img.shape[0]) else cv2.INTER_LINEAR
+            img = cv2.resize(img, (target_w, target_h), interpolation=_interp)
     
     h, w, _ = img.shape
+
+    _has_zones_img = bool(options.get('patch_roi') or (reverse and options.get('optical_markers')))
+    _expand_gb = bool(guard_band > 0 and proc_vid and not _has_zones_img)
+    if reverse and _expand_gb:
+        in_w, in_h = w, h
+        w, h = guard_band_orig_size(in_w, in_h, cols, rows, guard_band)
+    else:
+        in_w, in_h = w, h
 
     # ── Block grid (lossless: last block absorbs edge pixels) ──────────
     all_blocks = get_blocks(w, h, cols, rows)   # exactly cols*rows entries
     n_blocks = len(all_blocks)                   # == cols * rows
+    if _expand_gb:
+        enc_w, enc_h = guard_band_frame_size(w, h, cols, rows, guard_band)
+        enc_blocks = expand_blocks_with_guard_band(all_blocks, cols, guard_band)
+    else:
+        enc_w, enc_h = w, h
+        enc_blocks = all_blocks
 
     if not reverse and options.get('export_svg', True):
         try:
@@ -287,7 +306,8 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                     zone_bg = cv2.resize(zone_bg, (zw, zh))
                 new_zone = _encrypt_zone_nested(
                     zone_bg, center_img, cols, rows,
-                    options.get('center_size', '1/4'), seed, video_encrypt_mode)
+                    options.get('center_size', '1/4'), seed, video_encrypt_mode,
+                    color_invert=color_invert, guard_band=guard_band)
                 new_img = img.copy()
                 new_img[py1:py2, px1:px2] = new_zone
                 if options.get('optical_markers'):
@@ -304,7 +324,8 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                 if _in_first:
                     patch = inpaint_optical_markers(patch, 0, 0, zw, zh, placement='inside')
                 restored_zone, clean_center = _decrypt_zone_nested(
-                    patch, cols, rows, options.get('center_size', '1/4'), seed, video_encrypt_mode)
+                    patch, cols, rows, options.get('center_size', '1/4'), seed, video_encrypt_mode,
+                    color_invert=color_invert, guard_band=guard_band)
                 new_img = img.copy()
                 new_img[py1:py2, px1:px2] = restored_zone
                 if options.get('optical_markers') and not _in_first:
@@ -333,6 +354,16 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
             # Calculate inner columns/rows for central image scrambling
             cols_inner, rows_inner = center_inner_grid(cols, rows, center_size)
             center_blocks = get_blocks(cw, ch, cols_inner, rows_inner)
+            if _expand_gb:
+                enc_center_blocks = expand_blocks_with_guard_band(center_blocks, cols_inner, guard_band)
+                _c_start = (cols - cols_inner) // 2
+                _r_start = (rows - rows_inner) // 2
+                cx1_enc, cy1_enc = enc_blocks[_r_start * cols + _c_start][0], enc_blocks[_r_start * cols + _c_start][1]
+                cx2_enc, cy2_enc = enc_blocks[(_r_start + rows_inner - 1) * cols + (_c_start + cols_inner - 1)][2], enc_blocks[(_r_start + rows_inner - 1) * cols + (_c_start + cols_inner - 1)][3]
+                cw_enc, ch_enc = cx2_enc - cx1_enc, cy2_enc - cy1_enc
+            else:
+                enc_center_blocks = center_blocks
+                cx1_enc, cy1_enc, cx2_enc, cy2_enc, cw_enc, ch_enc = cx1, cy1, cx2, cy2, cw, ch
 
             # Setup central image tile scrambling
             dest_to_src_center = {idx: idx for idx in range(cols_inner * rows_inner)}
@@ -348,35 +379,46 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                 # Restore Image 1 (Background)
                 restored_img = np.zeros((h, w, 3), dtype=np.uint8)
                 if video_encrypt_mode in ['external', 'both']:
+                    outer_inv_mask = seeded_invert_mask(N_outer, seed) if color_invert == 'blocks' else None
                     # Unscramble outer background blocks
                     for j in range(N_outer):
                         # Destination block in the original layout (by flat index)
                         idx = shuffled_outer[j]
-                        dx1, dy1, dx2, dy2 = all_blocks[idx]
+                        dx1, dy1, dx2, dy2 = enc_blocks[idx]
                         tile = img[dy1:dy2, dx1:dx2]
+                        if color_invert == 'full' or (outer_inv_mask is not None and outer_inv_mask[j]):
+                            tile = cv2.bitwise_not(tile)
 
                         # Source position in the packed source grid
                         x1, y1, x2, y2 = src_blocks_outer[j]
-                        tile_resized = cv2.resize(tile, (x2 - x1, y2 - y1))
-                        restored_img[y1:y2, x1:x2] = tile_resized
+                        restored_img[y1:y2, x1:x2] = strip_tile_guard_band(
+                            tile, x2 - x1, y2 - y1, guard_band if _expand_gb else 0)
+                elif _expand_gb:
+                    for idx in outer_indices:
+                        sx1, sy1, sx2, sy2 = enc_blocks[idx]
+                        dx1, dy1, dx2, dy2 = all_blocks[idx]
+                        restored_img[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                            img[sy1:sy2, sx1:sx2], dx2 - dx1, dy2 - dy1, guard_band)
                 else:
                     # Background is untouched, copy directly
                     restored_img = img.copy()
 
                 # Extract Image 2 (Center)
-                center_img = img[cy1:cy2, cx1:cx2]
+                center_img = img[cy1_enc:cy2_enc, cx1_enc:cx2_enc]
                 if video_encrypt_mode in ['center', 'both']:
+                    center_inv_mask = seeded_invert_mask(cols_inner * rows_inner, seed) if color_invert == 'blocks' else None
                     # Unscramble center image using per-block coords
                     unscrambled_c = np.zeros((ch, cw, 3), dtype=np.uint8)
                     for i in range(cols_inner * rows_inner):
                         t_idx = dest_to_src_center[i]
-                        sx1, sy1, sx2, sy2 = center_blocks[t_idx]
+                        sx1, sy1, sx2, sy2 = enc_center_blocks[t_idx]
                         dx1, dy1, dx2, dy2 = center_blocks[i]
                         tile = center_img[sy1:sy2, sx1:sx2]
+                        if color_invert == 'full' or (center_inv_mask is not None and center_inv_mask[i]):
+                            tile = cv2.bitwise_not(tile)
                         dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                        if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                            tile = cv2.resize(tile, (dw_blk, dh_blk))
-                        unscrambled_c[dy1:dy2, dx1:dx2] = tile
+                        unscrambled_c[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                            tile, dw_blk, dh_blk, guard_band if _expand_gb else 0)
                     center_img_to_write = unscrambled_c
                 else:
                     center_img_to_write = center_img
@@ -386,23 +428,28 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                 save_image(f"{base}_center{ext}", center_img_to_write)
             else:
                 # Encrypt (Scramble Background into outer blocks)
-                new_img = np.zeros((h, w, 3), dtype=np.uint8)
+                new_img = np.zeros((enc_h, enc_w, 3), dtype=np.uint8)
                 if video_encrypt_mode in ['external', 'both']:
+                    outer_inv_mask = seeded_invert_mask(N_outer, seed) if color_invert == 'blocks' else None
                     for j in range(N_outer):
                         # Read from source packed grid
                         x1, y1, x2, y2 = src_blocks_outer[j]
                         tile = img[y1:y2, x1:x2]
+                        if color_invert == 'full' or (outer_inv_mask is not None and outer_inv_mask[j]):
+                            tile = cv2.bitwise_not(tile)
 
                         # Write to destination block in the shuffled outer layout
                         idx = shuffled_outer[j]
-                        dx1, dy1, dx2, dy2 = all_blocks[idx]
-                        tile_resized = cv2.resize(tile, (dx2 - dx1, dy2 - dy1))
-                        new_img[dy1:dy2, dx1:dx2] = tile_resized
+                        dx1, dy1, dx2, dy2 = enc_blocks[idx]
+                        new_img[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                            tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
                 else:
-                    # Background is untouched, copy directly
+                    # Background is untouched, copy directly (padded if guard_band active)
                     for idx in outer_indices:
-                        dx1, dy1, dx2, dy2 = all_blocks[idx]
-                        new_img[dy1:dy2, dx1:dx2] = img[dy1:dy2, dx1:dx2]
+                        sx1, sy1, sx2, sy2 = all_blocks[idx]
+                        dx1, dy1, dx2, dy2 = enc_blocks[idx]
+                        new_img[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                            img[sy1:sy2, sx1:sx2], dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
 
                 # Write center media
                 if options.get('center_path') and os.path.exists(options['center_path']):
@@ -411,20 +458,24 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                         center_resized = cv2.resize(center_img, (cw, ch))
 
                         if video_encrypt_mode in ['center', 'both']:
+                            center_inv_mask = seeded_invert_mask(cols_inner * rows_inner, seed) if color_invert == 'blocks' else None
                             # Scramble center image frame using per-block coords
-                            scrambled_c = np.zeros((ch, cw, 3), dtype=np.uint8)
+                            scrambled_c = np.zeros((ch_enc, cw_enc, 3), dtype=np.uint8)
                             for i in range(cols_inner * rows_inner):
                                 t_idx = dest_to_src_center[i]
                                 sx1, sy1, sx2, sy2 = center_blocks[t_idx]
-                                dx1, dy1, dx2, dy2 = center_blocks[i]
+                                dx1, dy1, dx2, dy2 = enc_center_blocks[i]
                                 tile = center_resized[sy1:sy2, sx1:sx2]
+                                if color_invert == 'full' or (center_inv_mask is not None and center_inv_mask[t_idx]):
+                                    tile = cv2.bitwise_not(tile)
                                 dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                    tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                scrambled_c[dy1:dy2, dx1:dx2] = tile
+                                scrambled_c[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                    tile, dw_blk, dh_blk, guard_band if _expand_gb else 0)
                             center_resized = scrambled_c
+                        elif _expand_gb:
+                            center_resized = cv2.resize(center_resized, (cw_enc, ch_enc))
 
-                        new_img[cy1:cy2, cx1:cx2] = center_resized
+                        new_img[cy1_enc:cy2_enc, cx1_enc:cx2_enc] = center_resized
                 save_image(output_path, new_img)
         elif options.get('patch_roi') or (reverse and options.get('optical_markers')):
             # If decrypting with optical markers and no explicit patch_roi was specified in the key:
@@ -463,16 +514,20 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                 for i, v in enumerate(shuffled):
                     dest_to_src[i] = v
 
+            roi_inv_mask = seeded_invert_mask(n_roi_blocks, seed) if color_invert == 'blocks' else None
             new_img = img.copy()
             for i in range(n_roi_blocks):
                 t_idx = dest_to_src[i]
                 sx1, sy1, sx2, sy2 = roi_blocks[t_idx]
                 dx1, dy1, dx2, dy2 = roi_blocks[i]
                 tile = img[sy1:sy2, sx1:sx2]
+                if color_invert == 'full' or (roi_inv_mask is not None and roi_inv_mask[i if reverse else t_idx]):
+                    tile = cv2.bitwise_not(tile)
                 dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                    tile = cv2.resize(tile, (dw_blk, dh_blk))
-                new_img[dy1:dy2, dx1:dx2] = tile
+                if reverse:
+                    new_img[dy1:dy2, dx1:dx2] = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
+                else:
+                    new_img[dy1:dy2, dx1:dx2] = pad_tile_guard_band(tile, dw_blk, dh_blk, guard_band, shrink_to_fit=True)
 
             # Optical marker stamping on encrypt or restoration on decrypt.
             # int(round()): stamp/inpaint pixel zone must equal the descramble
@@ -507,16 +562,30 @@ def process_image_file(input_path, output_path, options, progress_dict, task_id)
                 for i, v in enumerate(shuffled):
                     dest_to_src[i] = v
 
-            new_img = img.copy()
-            for i in range(n_blocks):
-                t_idx = dest_to_src[i]
-                sx1, sy1, sx2, sy2 = all_blocks[t_idx]
-                dx1, dy1, dx2, dy2 = all_blocks[i]
-                tile = img[sy1:sy2, sx1:sx2]
-                dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                    tile = cv2.resize(tile, (dw_blk, dh_blk))
-                new_img[dy1:dy2, dx1:dx2] = tile
+            if reverse:
+                new_img = img[0:h, 0:w].copy() if _expand_gb else img.copy()
+                full_inv_mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
+                for i in range(n_blocks):
+                    t_idx = dest_to_src[i]
+                    sx1, sy1, sx2, sy2 = enc_blocks[t_idx]
+                    dx1, dy1, dx2, dy2 = all_blocks[i]
+                    tile = img[sy1:sy2, sx1:sx2]
+                    if color_invert == 'full' or (full_inv_mask is not None and full_inv_mask[i]):
+                        tile = cv2.bitwise_not(tile)
+                    new_img[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                        tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+            else:
+                new_img = np.zeros((enc_h, enc_w, 3), dtype=np.uint8) if _expand_gb else img.copy()
+                full_inv_mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
+                for i in range(n_blocks):
+                    t_idx = dest_to_src[i]
+                    sx1, sy1, sx2, sy2 = all_blocks[t_idx]
+                    dx1, dy1, dx2, dy2 = enc_blocks[i]
+                    tile = img[sy1:sy2, sx1:sx2]
+                    if color_invert == 'full' or (full_inv_mask is not None and full_inv_mask[t_idx]):
+                        tile = cv2.bitwise_not(tile)
+                    new_img[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                        tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
             save_image(output_path, new_img)
     else:
         save_image(output_path, img)

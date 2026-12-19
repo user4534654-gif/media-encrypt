@@ -471,6 +471,74 @@ def t8_forensic_window(tmp):
             "glitch_ok": True}
 
 
+def _ssim_gray(a, b):
+    ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mu1 = cv2.GaussianBlur(ga, (11, 11), 1.5)
+    mu2 = cv2.GaussianBlur(gb, (11, 11), 1.5)
+    s1 = cv2.GaussianBlur(ga * ga, (11, 11), 1.5) - mu1 * mu1
+    s2 = cv2.GaussianBlur(gb * gb, (11, 11), 1.5) - mu2 * mu2
+    s12 = cv2.GaussianBlur(ga * gb, (11, 11), 1.5) - mu1 * mu2
+    num = (2.0 * mu1 * mu2 + c1) * (2.0 * s12 + c2)
+    den = (mu1 * mu1 + mu2 * mu2 + c1) * (s1 + s2 + c2)
+    return float(np.mean(num / np.maximum(den, 1e-12)))
+
+
+def t9_center_guard_band_quality(tmp):
+    """T9: Center + guard_band=2 quality & dimension preservation."""
+    from core.video_processor import process_video_file
+    W, H, fps, nframes = 160, 120, 10, 6
+    cols, rows, seed = 4, 4, 5150
+    src = os.path.join(tmp, "t9_outer.mp4")
+    csrc = os.path.join(tmp, "t9_center.mp4")
+    enc = os.path.join(tmp, "t9_enc.mp4")
+    dec = os.path.join(tmp, "t9_dec.mp4")
+    cdec = os.path.join(tmp, "t9_dec_center.mp4")
+
+    for path, pw, ph, phase in [(src, W, H, 0), (csrc, W // 2, H // 2, 8)]:
+        vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (pw, ph))
+        for f in range(nframes):
+            fr = checkerboard(pw, ph, cell=16, phase=phase + f * 3)
+            vw.write(fr)
+        vw.release()
+
+    opts = {
+        "process_video": True, "process_audio": False,
+        "cols": cols, "rows": rows, "seed": seed, "export_svg": False,
+        "vid_codec": "libx264", "vid_bitrate": "2000k", "vid_preset": "ultrafast",
+        "center": True, "center_path": csrc, "center_size": "1/4",
+        "video_encrypt_mode": "both", "guard_band": 2,
+    }
+    process_video_file(src, enc, dict(opts, reverse=False), {}, "t9_enc")
+    ecap = cv2.VideoCapture(enc)
+    ew, eh = int(ecap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(ecap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ecap.release()
+    assert (ew, eh) == (W + 4 * cols, H + 4 * rows), f"unexpected guard-band size {(ew, eh)}"
+
+    process_video_file(enc, dec, dict(opts, reverse=True), {}, "t9_dec")
+
+    def _read(p):
+        c = cv2.VideoCapture(p)
+        arr = []
+        while True:
+            ok, fr = c.read()
+            if not ok:
+                break
+            arr.append(fr)
+        c.release()
+        return arr
+
+    fo, fd = _read(src), _read(dec)
+    co, cd = _read(csrc), _read(cdec)
+    assert len(fo) == len(fd) == nframes and len(co) == len(cd) == nframes
+    outer_ssim = float(np.mean([_ssim_gray(a, b) for a, b in zip(fo, fd)]))
+    center_ssim = float(np.mean([_ssim_gray(a, b) for a, b in zip(co, cd)]))
+    assert outer_ssim > 0.75, f"outer SSIM too low: {outer_ssim}"
+    assert center_ssim > 0.75, f"center SSIM too low: {center_ssim}"
+    return {"enc_dim": f"{ew}x{eh}", "outer_ssim": round(outer_ssim, 3), "center_ssim": round(center_ssim, 3)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="skip video test")
@@ -490,6 +558,7 @@ def main():
             check("T5 video per-frame encrypt/restore", lambda: t5_video(tmp))
             check("T7 optical markers in/outside + probe", lambda: t7_optical_markers(tmp))
             check("T8 forensic +-1s loss/recovery/move", lambda: t8_forensic_window(tmp))
+            check("T9 center + guard_band=2 quality", lambda: t9_center_guard_band_quality(tmp))
     print("-" * 70)
     print(f"  PASS={REPORT['passed']}  FAIL={REPORT['failed']}")
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),

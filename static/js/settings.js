@@ -36,7 +36,8 @@ function collectSettings() {
         v_bit: bitSlider ? bitSlider.value : '3000',
         v_spatial_mode: val('v_spatial_mode', 'off'),
         zone_priority_strength: val('zone_priority_strength', '40'),
-        autoQuality: chk('autoQualityToggle', true),
+        qualityMode: (typeof getQualityMode === 'function') ? getQualityMode() : 'auto',
+        autoQuality: (typeof autoQualityIsEnabled === 'function') ? autoQualityIsEnabled() : true,
         autoQualityPct: val('autoQualityPct', '0'),
         a_sr_auto: chk('a_sr_auto', true),
         a_sr_slider: val('a_sr_slider', '48000'),
@@ -48,8 +49,6 @@ function collectSettings() {
         sid: val('sid', ''),
         aspectLock: chk('aspectLock', true),
         noScale: chk('noScale', false),
-        resW: val('resW', ''),
-        resH: val('resH', ''),
         img_cols: val('img_cols', '10'),
         img_rows: val('img_rows', '10'),
         img_sid: val('img_sid', ''),
@@ -81,6 +80,13 @@ function collectSettings() {
         imgExportSvg: chk('imgExportSvg', true),
         useGpu: chk('useGpu', false),
         scrambleTune: chk('scrambleTune', true),
+        gridAlign: val('gridAlign', 'off'),
+        vidGuardBand: val('vidGuardBand', 'off'),
+        imgGuardBand: val('imgGuardBand', 'off'),
+        vidAdvancedToggle: chk('vidAdvancedToggle', false),
+        vidColorInvert: val('vidColorInvert', 'off'),
+        imgAdvancedToggle: chk('imgAdvancedToggle', false),
+        imgColorInvert: val('imgColorInvert', 'off'),
         saveKeyFile: chk('saveKeyFile', true),
         imgSaveKeyFile: chk('imgSaveKeyFile', true),
         audSaveKeyFile: chk('audSaveKeyFile', true),
@@ -214,18 +220,27 @@ function applySettingsObject(settings) {
             if (bitLabel) bitLabel.textContent = 'Max Dynamic Bitrate: ' + settings.v_bit + 'k';
         }
         
-        // Auto Quality (size target). Older presets stored the bitrate
-        // "Auto" checkbox instead: migrate it to the new switch.
-        if (settings.autoQuality !== undefined) {
-            setChecked('autoQualityToggle', settings.autoQuality);
-            if (typeof setAutoQualityEnabled === 'function') setAutoQualityEnabled(settings.autoQuality, true);
-        } else if (settings.autoVidBitrate !== undefined) {
-            setChecked('autoQualityToggle', settings.autoVidBitrate !== false);
-            if (typeof setAutoQualityEnabled === 'function') setAutoQualityEnabled(settings.autoVidBitrate !== false, true);
+        // Quality Mode (Auto | Manual) + legacy preset migration.
+        if (settings.qualityMode === 'manual') {
+            if (typeof setQualityMode === 'function') setQualityMode('manual', true);
+            if (settings.autoQuality === false && typeof setAutoQualityEnabled === 'function') {
+                setAutoQualityEnabled(false, true);
+            }
+        } else if (settings.qualityMode === 'auto') {
+            if (typeof setQualityMode === 'function') setQualityMode('auto', true);
+        } else if (settings.autoQuality === false || settings.autoVidBitrate === false) {
+            if (typeof setAutoQualityEnabled === 'function') setAutoQualityEnabled(false, true);
+        } else if (settings.autoQualityPct !== undefined && String(settings.autoQualityPct) !== '0') {
+            if (typeof setQualityMode === 'function') setQualityMode('manual', true);
+        } else {
+            if (typeof setQualityMode === 'function') setQualityMode('auto', true);
         }
         if (settings.autoQualityPct !== undefined) {
             setVal('autoQualityPct', settings.autoQualityPct);
-            if (typeof onAutoQualityPct === 'function') onAutoQualityPct(settings.autoQualityPct, true);
+            const pctEl = document.getElementById('autoQualityPctVal');
+            const pctNum = parseInt(settings.autoQualityPct, 10) || 0;
+            if (pctEl) pctEl.textContent = (pctNum > 0 ? '+' : '') + pctNum + '%';
+            if (typeof updateAutoQualityReadout === 'function') updateAutoQualityReadout();
         }
         
         const aSrSliderEl = document.getElementById('a_sr_slider');
@@ -255,8 +270,6 @@ function applySettingsObject(settings) {
         
         setChecked('aspectLock', settings.aspectLock);
         setChecked('noScale', settings.noScale);
-        setVal('resW', settings.resW);
-        setVal('resH', settings.resH);
         
         setVal('img_cols', settings.img_cols);
         setVal('img_rows', settings.img_rows);
@@ -338,6 +351,15 @@ function applySettingsObject(settings) {
         setChecked('imgExportSvg', settings.imgExportSvg !== false);
         setChecked('useGpu', settings.useGpu === true);
         setChecked('scrambleTune', settings.scrambleTune !== false);
+        setVal('gridAlign', settings.gridAlign || 'off');
+        setVal('vidGuardBand', settings.vidGuardBand || 'off');
+        setVal('imgGuardBand', settings.imgGuardBand || 'off');
+        setChecked('vidAdvancedToggle', settings.vidAdvancedToggle === true);
+        setVal('vidColorInvert', settings.vidColorInvert || 'off');
+        if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('vid', settings.vidAdvancedToggle === true);
+        setChecked('imgAdvancedToggle', settings.imgAdvancedToggle === true);
+        setVal('imgColorInvert', settings.imgColorInvert || 'off');
+        if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('img', settings.imgAdvancedToggle === true);
         setChecked('saveKeyFile', settings.saveKeyFile !== false);
         setChecked('imgSaveKeyFile', settings.imgSaveKeyFile !== false);
         setChecked('audSaveKeyFile', settings.audSaveKeyFile !== false);
@@ -391,11 +413,11 @@ function applySettingsObject(settings) {
 function initAutoSave() {
     const inputs = [
         'themeToggle', 'encVideo', 'encAudio', 'v_fmt', 'v_codec', 'v_preset', 'v_bit_slider', 'autoQualityToggle', 'autoQualityPct',
-        'a_sr_slider', 'a_sr_auto', 'a_codec', 'a_bit_slider', 'a_bit_auto', 'cols', 'rows', 'sid', 'aspectLock', 'noScale', 'resW', 'resH',
+        'a_sr_slider', 'a_sr_auto', 'a_codec', 'a_bit_slider', 'a_bit_auto', 'cols', 'rows', 'sid', 'aspectLock', 'noScale',
         'img_cols', 'img_rows', 'img_sid', 'carrier_freq_slider', 'audio_sr_slider', 'audio_sr_auto', 'audio_codec',
         'audio_bit_slider', 'audio_bit_auto', 'audio_fmt', 'decKey', 'aud_method', 'aud_splits', 'aud_seed', 'aud_vol_factor_slider',
         'v_aud_method', 'v_aud_splits', 'vol_factor_slider', 'trackLSourceSelect', 'trackRSourceSelect', 'trackLEncCheckbox', 'trackREncCheckbox', 'center_size', 'img_center_size',
-        'outer_end_action', 'center_end_action', 'center_aud_action', 'exportSvg', 'imgExportSvg', 'useGpu', 'scrambleTune', 'saveKeyFile', 'imgSaveKeyFile', 'audSaveKeyFile',
+        'outer_end_action', 'center_end_action', 'center_aud_action', 'exportSvg', 'imgExportSvg', 'useGpu', 'scrambleTune', 'gridAlign', 'vidGuardBand', 'imgGuardBand', 'vidAdvancedToggle', 'vidColorInvert', 'imgAdvancedToggle', 'imgColorInvert', 'saveKeyFile', 'imgSaveKeyFile', 'audSaveKeyFile',
         'enableSpatialZones', 'patchRoiInvert', 'patchOpticalMarkers', 'patchMarkerPlacement', 'patchCoordX1', 'patchCoordY1', 'patchCoordX2', 'patchCoordY2',
         'imgEnableSpatialZones', 'imgRoiInvert', 'imgOpticalMarkers', 'imgMarkerPlacement', 'imgCoordX1', 'imgCoordY1', 'imgCoordX2', 'imgCoordY2',
         'v_spatial_mode', 'zone_priority_strength'
@@ -415,6 +437,11 @@ function toggleVidBitrateAuto(isAuto) {
     if (typeof setAutoQualityEnabled === 'function') {
         setAutoQualityEnabled(!!isAuto);
     }
+}
+
+function toggleAdvancedSettings(prefix, on) {
+    const sec = document.getElementById(prefix + 'AdvancedSection');
+    if (sec) sec.classList.toggle('hidden', !on);
 }
 
 function toggleZonePriority(mode) {

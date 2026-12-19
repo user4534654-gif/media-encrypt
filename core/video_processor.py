@@ -9,15 +9,34 @@ import imageio_ffmpeg
 creation_flags = 0
 if sys.platform == "win32":
     creation_flags = subprocess.CREATE_NO_WINDOW
-from core.crypto import seeded_shuffle, stamp_optical_markers, restore_optical_markers, detect_optical_markers, detect_all_optical_markers, inpaint_optical_markers, check_marker_presence, _calculate_marker_boxes, forensic_marker_window
+from core.crypto import seeded_shuffle, seeded_invert_mask, normalize_color_invert, pad_tile_guard_band, strip_tile_guard_band, stamp_optical_markers, restore_optical_markers, detect_optical_markers, detect_all_optical_markers, inpaint_optical_markers, check_marker_presence, _calculate_marker_boxes, forensic_marker_window
 from core.audio import process_audio_file
-from core.grid_utils import find_best_grid, get_outer_blocks, get_blocks, get_roi_blocks, center_inner_grid
+from core.grid_utils import find_best_grid, get_outer_blocks, get_blocks, get_aligned_blocks, parse_grid_align, parse_guard_band, guard_band_frame_size, guard_band_orig_size, expand_blocks_with_guard_band, get_roi_blocks, center_inner_grid
 from core.svg_generator import export_grid_to_svg, export_scrambled_grid_to_svg
 from core.svg_generator import export_zone_to_svg, export_scrambled_zone_to_svg
 from core.tempdir import get_temp_file_path
 from core.logger import LiveDebugger
 
 _AVAILABLE_HW_ENCODERS = None
+
+def _resize_frame(frame, width, height):
+    """Resize a frame to (width, height) with proper anti-aliasing.
+
+    cv2.resize defaults to INTER_LINEAR, which SAMPLES instead of averaging
+    when shrinking: high-frequency detail (fine texture, text) aliases into
+    incompressible noise that the encoder then spends the bitrate fighting,
+    and the decrypted restore inherits the mess. That is the classic
+    "1080p -> 720p at the same file size looks terrible" trap: same bitrate,
+    fewer pixels, but aliased noise eats the budget. Shrinking uses
+    INTER_AREA (box averaging); growing keeps INTER_LINEAR.
+    """
+    if frame is None or width <= 0 or height <= 0:
+        return frame
+    h, w = frame.shape[:2]
+    if w == width and h == height:
+        return frame
+    interp = cv2.INTER_AREA if (width < w or height < h) else cv2.INTER_LINEAR
+    return cv2.resize(frame, (width, height), interpolation=interp)
 
 def get_available_hw_encoders():
     """Detect available FFmpeg hardware-accelerated video encoders."""
@@ -171,6 +190,141 @@ def _close_ffmpeg_proc(p, name="FFmpeg"):
         err_text = stderr_bytes.decode('utf-8', errors='ignore')
         LiveDebugger.log("FFMPEG_ERROR", f"{name} encoding failed with returncode {p.returncode}: {err_text.strip()}", level="ERROR", module="VIDEO")
 
+
+class _PyAVVideoReader:
+    """cv2.VideoCapture-compatible frame reader backed by PyAV.
+
+    Some OpenCV builds (notably the ones shipped in Google Colab) demux an
+    AV1/libdav1d file successfully but cannot decode its frames: isOpened()
+    is true while the first read() returns False. The old pipeline treated
+    that as an empty source and wrote a zero-byte "completed" output. PyAV
+    bundles a modern FFmpeg with the AV1 decoder, so it acts as a drop-in
+    reader for those streams.
+
+    Implements only the surface the video pipeline uses: isOpened, get, set,
+    read and release.
+    """
+    def __init__(self, path):
+        import av
+        self._path = path
+        self._container = av.open(path)
+        video_streams = [s for s in self._container.streams if s.type == 'video']
+        if not video_streams:
+            self._container.close()
+            raise RuntimeError(f"No video stream in '{path}'")
+        self._stream = video_streams[0]
+        rate = self._stream.average_rate
+        self._fps = float(rate) if rate and float(rate) > 0 else 30.0
+        count = int(self._stream.frames or 0)
+        if count <= 0 and self._container.duration:
+            count = int(round((float(self._container.duration) / 1_000_000.0) * self._fps))
+        self._frame_count = count
+        self._width = int(self._stream.width or 0)
+        self._height = int(self._stream.height or 0)
+        self._pos = 0
+        self._frames = self._container.decode(video=0)
+
+    def isOpened(self):
+        return self._container is not None
+
+    def get(self, prop):
+        if prop == cv2.CAP_PROP_FPS:
+            return self._fps
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return self._frame_count
+        if prop == cv2.CAP_PROP_FRAME_WIDTH:
+            return self._width
+        if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+            return self._height
+        if prop == cv2.CAP_PROP_POS_FRAMES:
+            return self._pos
+        return 0.0
+
+    def set(self, prop, value):
+        if prop != cv2.CAP_PROP_POS_FRAMES:
+            return False
+        idx = max(0, int(value))
+        try:
+            if idx == 0:
+                self._container.seek(0, stream=self._stream, backward=True)
+            else:
+                tb = self._stream.time_base
+                offset = int((idx / self._fps) / float(tb)) if tb else int(idx / self._fps * 1_000_000)
+                self._container.seek(offset, stream=self._stream, backward=True)
+            self._frames = self._container.decode(video=0)
+            self._pos = idx
+            return True
+        except Exception:
+            # A few demuxers reject seeking; reopen and decode up to the index.
+            self.release()
+            self.__init__(self._path)
+            skipped = 0
+            while skipped < idx:
+                ok, _ = self.read()
+                if not ok:
+                    break
+                skipped += 1
+            return True
+
+    def read(self):
+        if self._container is None:
+            return False, None
+        try:
+            frame = next(self._frames)
+            arr = frame.to_ndarray(format='bgr24')
+            self._pos += 1
+            return True, arr
+        except StopIteration:
+            return False, None
+        except Exception as e:
+            LiveDebugger.log("PYAV_FRAME_ERR", f"PyAV frame decode failed at {self._pos}: {e}", level="WARNING", module="VIDEO")
+            return False, None
+
+    def release(self):
+        if self._container is not None:
+            try:
+                self._container.close()
+            except Exception:
+                pass
+            self._container = None
+            self._frames = None
+
+
+def _open_video_reader(path):
+    """Open `path` for sequential frame reads, with a PyAV fallback.
+
+    The first frame is decoded as a capability probe and then rewound, so the
+    caller always starts at frame 0. If OpenCV cannot decode the source, the
+    PyAV reader is returned instead; if neither can, a clear error is raised
+    rather than letting an empty stream produce a broken output file.
+    """
+    cap = cv2.VideoCapture(path)
+    if cap.isOpened():
+        ok, _ = cap.read()
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        if ok:
+            return cap
+        cap.release()
+
+    try:
+        reader = _PyAVVideoReader(path)
+    except Exception as e:
+        raise RuntimeError(
+            f"Cannot open '{os.path.basename(path)}': OpenCV could not decode its frames "
+            f"and the PyAV fallback failed: {e}"
+        ) from e
+    ok, _ = reader.read()
+    reader.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    if not ok:
+        reader.release()
+        raise RuntimeError(
+            f"Cannot decode any frame from '{os.path.basename(path)}' "
+            "(OpenCV and PyAV both failed)."
+        )
+    LiveDebugger.log("VIDEO_READER", f"OpenCV could not decode '{os.path.basename(path)}'; using the PyAV frame reader.", level="INFO", module="VIDEO")
+    return reader
+
+
 def _parse_bitrate_envelope(envelope):
     """Validate a 🌊 wave envelope -> (avg_kbps, max_kbps) or (None, None).
 
@@ -242,16 +396,17 @@ def build_video_encoder_args(chosen_codec, vid_bitrate, vid_preset, spatial_mode
     is_h264 = any(x in codec_lower for x in ['x264', 'h264'])
     is_h265 = any(x in codec_lower for x in ['x265', 'hevc', 'h265'])
     is_vp9 = any(x in codec_lower for x in ['vp9', 'libvpx'])
+    is_av1 = any(x in codec_lower for x in ['av1', 'libaom', 'svtav1'])
     is_nvenc = 'nvenc' in codec_lower
     is_qsv = 'qsv' in codec_lower
     is_vt = 'videotoolbox' in codec_lower
     is_amf = 'amf' in codec_lower
     is_prores = 'prores' in codec_lower
 
-    # CBR is only meaningful for the capped-ABR path: a wave carries its
-    # own avg/max (constrained VBR) and Zone Priority is quality-driven
-    # (CRF), so neither can spend an exact size budget.
-    _cbr = bool(size_target and not _prio and not env_avg and not is_prores)
+    # Auto Quality size target uses CRF + maxrate (Constrained CRF) instead of
+    # strict CBR so simple scenes save bits while complex scrambled scenes stay
+    # capped under the target size budget.
+    _aq_crf = bool(size_target and not _prio and not env_avg and not is_prores)
 
     if _prio:
         # ── Mode 'priority': Zone Priority (Constrained VBR + AQ + steering)
@@ -290,10 +445,21 @@ def build_video_encoder_args(chosen_codec, vid_bitrate, vid_preset, spatial_mode
         # (complex scenes may burst up to it, simple scenes save bits).
         if env_avg and env_max and not is_prores:
             args.extend(['-b:v', f'{env_avg}k', '-maxrate', f'{env_max}k', '-bufsize', f'{env_max * 2}k'])
-        elif _cbr:
-            # Size target: CBR (min = max = budget) so the encoder really
-            # spends the bits. Plain ABR would undershoot the target.
-            args.extend(['-b:v', b_val, '-minrate', b_val, '-maxrate', b_val, '-bufsize', buf_val])
+        elif _aq_crf:
+            if is_nvenc:
+                args.extend(['-rc', 'vbr', '-cq', '21', '-b:v', '0', '-maxrate', b_val, '-bufsize', buf_val])
+            elif is_h264:
+                args.extend(['-crf', '20', '-maxrate', b_val, '-bufsize', buf_val])
+            elif is_h265:
+                args.extend(['-crf', '22', '-maxrate', b_val, '-bufsize', buf_val])
+            elif is_vp9:
+                args.extend(['-crf', '24', '-b:v', b_val])
+            elif is_av1:
+                args.extend(['-crf', '28', '-b:v', '0', '-maxrate', b_val, '-bufsize', buf_val])
+            else:
+                args.extend(['-b:v', b_val])
+                if not is_prores:
+                    args.extend(['-maxrate', b_val, '-bufsize', buf_val])
         else:
             args.extend(['-b:v', b_val])
             if not is_prores:
@@ -313,28 +479,12 @@ def build_video_encoder_args(chosen_codec, vid_bitrate, vid_preset, spatial_mode
         if not is_prores and not is_qsv:
             args.extend(['-pix_fmt', 'yuv420p'])
 
-    if scramble_tune or _cbr:
+    if scramble_tune:
         # Software x264/x265 only (exact encoder match — never HW wrappers).
-        # The CBR HRD mode is merged into the same -x264-params/-x265-params
-        # value: ffmpeg keeps only the last occurrence of those options.
         if codec_lower == 'libx264':
-            x264_params = []
-            if _cbr:
-                x264_params.append('nal-hrd=cbr')
-            if scramble_tune:
-                x264_params.append('no-deblock=1')
-            args.extend(['-x264-params', ':'.join(x264_params)])
-            if scramble_tune:
-                args.extend(['-psy', '0', '-tune', 'ssim', '-chromaoffset', '-2'])
+            args.extend(['-x264-params', 'no-deblock=1', '-psy', '0', '-tune', 'ssim', '-chromaoffset', '-2'])
         elif codec_lower == 'libx265':
-            x265_params = []
-            if _cbr:
-                x265_params.append('hrd=cbr')
-            if scramble_tune:
-                x265_params.append('no-deblock=1')
-            args.extend(['-x265-params', ':'.join(x265_params)])
-            if scramble_tune:
-                args.extend(['-tune', 'ssim'])
+            args.extend(['-x265-params', 'no-deblock=1:no-sao=1', '-tune', 'ssim'])
 
     return args
 
@@ -551,7 +701,7 @@ def _zone_nested_geometry(zw, zh, cols, rows, center_size, seed):
     }
 
 
-def _encrypt_zone_nested(zone_bg, center_frame, cols, rows, center_size, seed, video_encrypt_mode):
+def _encrypt_zone_nested(zone_bg, center_frame, cols, rows, center_size, seed, video_encrypt_mode, color_invert='off', guard_band=0):
     """Encrypt one zone with a regular center-video pipeline inside it.
 
     - zone_bg: zh x zw BGR background content for this zone.
@@ -563,12 +713,15 @@ def _encrypt_zone_nested(zone_bg, center_frame, cols, rows, center_size, seed, v
     g = _zone_nested_geometry(zw, zh, cols, rows, center_size, seed)
     new_zone = np.zeros((zh, zw, 3), dtype=np.uint8)
     if video_encrypt_mode in ['external', 'both']:
+        outer_inv = seeded_invert_mask(g["n_outer"], seed) if color_invert == 'blocks' else None
         for j in range(g["n_outer"]):
             x1, y1, x2, y2 = g["src_blocks_outer_zone"][j]
             tile = zone_bg[y1:y2, x1:x2]
+            if color_invert == 'full' or (outer_inv is not None and outer_inv[j]):
+                tile = cv2.bitwise_not(tile)
             idx = g["shuffled_outer"][j]
             dx1, dy1, dx2, dy2 = g["all_blocks_zone"][idx]
-            tile_resized = cv2.resize(tile, (dx2 - dx1, dy2 - dy1))
+            tile_resized = pad_tile_guard_band(tile, dx2 - dx1, dy2 - dy1, guard_band, shrink_to_fit=True)
             new_zone[dy1:dy2, dx1:dx2] = tile_resized
     else:
         for idx in g["outer_indices"]:
@@ -576,19 +729,22 @@ def _encrypt_zone_nested(zone_bg, center_frame, cols, rows, center_size, seed, v
             new_zone[dy1:dy2, dx1:dx2] = zone_bg[dy1:dy2, dx1:dx2]
     cx1, cy1, cx2, cy2, cw, ch = g["cx1"], g["cy1"], g["cx2"], g["cy2"], g["cw"], g["ch"]
     if center_frame is not None:
-        frame_c = cv2.resize(center_frame, (cw, ch))
+        frame_c = _resize_frame(center_frame, cw, ch)
         if video_encrypt_mode in ['center', 'both']:
             scrambled = np.zeros((ch, cw, 3), dtype=np.uint8)
             cb = g["center_blocks"]
             m = g["dest_to_src_enc"]
-            for i in range(g["cols_inner"] * g["rows_inner"]):
+            n_c = g["cols_inner"] * g["rows_inner"]
+            c_inv = seeded_invert_mask(n_c, seed) if color_invert == 'blocks' else None
+            for i in range(n_c):
                 t_idx = m[i]
                 sx1, sy1, sx2, sy2 = cb[t_idx]
                 dx1, dy1, dx2, dy2 = cb[i]
                 tile = frame_c[sy1:sy2, sx1:sx2]
+                if color_invert == 'full' or (c_inv is not None and c_inv[t_idx]):
+                    tile = cv2.bitwise_not(tile)
                 dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                    tile = cv2.resize(tile, (dw_blk, dh_blk))
+                tile = pad_tile_guard_band(tile, dw_blk, dh_blk, guard_band, shrink_to_fit=True)
                 scrambled[dy1:dy2, dx1:dx2] = tile
             frame_c = scrambled
         new_zone[cy1:cy2, cx1:cx2] = frame_c
@@ -599,7 +755,7 @@ def _encrypt_zone_nested(zone_bg, center_frame, cols, rows, center_size, seed, v
     return new_zone
 
 
-def _decrypt_zone_nested(zone_enc, cols, rows, center_size, seed, video_encrypt_mode):
+def _decrypt_zone_nested(zone_enc, cols, rows, center_size, seed, video_encrypt_mode, color_invert='off', guard_band=0):
     """Inverse of _encrypt_zone_nested.
 
     Returns (restored_zone_bg, clean_center_inner). restored_zone_bg is the
@@ -616,25 +772,31 @@ def _decrypt_zone_nested(zone_enc, cols, rows, center_size, seed, video_encrypt_
         clean_center = np.zeros((ch, cw, 3), dtype=np.uint8)
         cb = g["center_blocks"]
         m = g["dest_to_src_dec"]
-        for i in range(g["cols_inner"] * g["rows_inner"]):
+        n_c = g["cols_inner"] * g["rows_inner"]
+        c_inv = seeded_invert_mask(n_c, seed) if color_invert == 'blocks' else None
+        for i in range(n_c):
             t_idx = m[i]
             sx1, sy1, sx2, sy2 = cb[t_idx]
             dx1, dy1, dx2, dy2 = cb[i]
             tile = center_enc[sy1:sy2, sx1:sx2]
+            if color_invert == 'full' or (c_inv is not None and c_inv[i]):
+                tile = cv2.bitwise_not(tile)
             dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-            if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                tile = cv2.resize(tile, (dw_blk, dh_blk))
+            tile = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
             clean_center[dy1:dy2, dx1:dx2] = tile
     else:
         clean_center = center_enc
     if video_encrypt_mode in ['external', 'both']:
         restored = np.zeros((zh, zw, 3), dtype=np.uint8)
+        outer_inv = seeded_invert_mask(g["n_outer"], seed) if color_invert == 'blocks' else None
         for j in range(g["n_outer"]):
             idx = g["shuffled_outer"][j]
             dx1, dy1, dx2, dy2 = g["all_blocks_zone"][idx]
             tile = zone_enc[dy1:dy2, dx1:dx2]
+            if color_invert == 'full' or (outer_inv is not None and outer_inv[j]):
+                tile = cv2.bitwise_not(tile)
             x1, y1, x2, y2 = g["src_blocks_outer_zone"][j]
-            tile_resized = cv2.resize(tile, (x2 - x1, y2 - y1))
+            tile_resized = strip_tile_guard_band(tile, x2 - x1, y2 - y1, guard_band)
             restored[y1:y2, x1:x2] = tile_resized
     else:
         # Center-only: background was never packed, so the inner background is
@@ -654,7 +816,21 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     target_w, target_h = options.get('target_w'), options.get('target_h')
     no_scale = options.get('no_scale', False)
     carrier_freq = options.get('carrier_freq', 8000)
-    video_encrypt_mode = options.get('video_encrypt_mode', 'external') # 'external', 'center', 'both'
+    video_encrypt_mode = options.get('video_encrypt_mode', 'external') # 'external', 'center', 'both', 'packed'
+    color_invert = normalize_color_invert(options.get('color_invert'))
+    guard_band = parse_guard_band(options.get('guard_band'))
+    # Packed mode: the center video is already encrypted by a separate job.
+    # This job only composites it, untouched, into the cover frame (cover is
+    # NOT scrambled either), and on decrypt outputs just the zoomed center.
+    # Audio scrambling is forced off so the key never promises an audio
+    # restore that the packed composite cannot carry (job_manager/main.py
+    # mirror this before building the key).
+    _packed = (video_encrypt_mode == 'packed')
+    if _packed:
+        proc_aud = False
+        LiveDebugger.log("PACKED", "Packed center mode: cover and center pass through untouched (video only, no audio scrambling).", level="INFO", module="VIDEO")
+        if not reverse and not options.get('center_path'):
+            LiveDebugger.log("PACKED_WARN", "Packed mode on encrypt but no center_path: the center rect will stay black. Upload/pick the pre-encrypted center video.", level="WARNING", module="VIDEO")
     patch_intervals = options.get('patch_intervals') # list of (start_sec, end_sec) tuples
 
     LiveDebugger.log("START_VIDEO", f"Processing video '{os.path.basename(input_path)}' | grid={cols}x{rows}, seed={seed}, mode={video_encrypt_mode}, patch_intervals={patch_intervals}, reverse={reverse}", level="INFO", module="VIDEO")
@@ -953,8 +1129,14 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                     patch_intervals=patch_intervals
                 )
 
+    if _packed and reverse:
+        # Packed decrypt outputs ONLY the zoomed center: the composite's
+        # audio track is the cover's, so muxing it under the inner video
+        # would be wrong. Video-only output.
+        has_audio = False
+
     # ── Video capture setup ──────────────────────────────────────────
-    cap = cv2.VideoCapture(input_path)
+    cap = _open_video_reader(input_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if total_frames <= 0:
@@ -968,10 +1150,60 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
 
     out_w = target_w if target_w else int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     out_h = target_h if target_h else int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    # Most 4:2:0 encoders (libx264, h264_nvenc, ...) reject odd dimensions.
+    # Snap to the nearest even size before any geometry is derived so the
+    # frame loop, grid and FFmpeg pipe all agree on the same dimensions.
+    out_w = max(2, int(round(int(out_w) / 2.0)) * 2)
+    out_h = max(2, int(round(int(out_h) / 2.0)) * 2)
+    LiveDebugger.log("DIM_EVEN", f"Output dimensions normalized to {out_w}x{out_h}", level="DEBUG", module="VIDEO")
+    _cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or out_w)
+    _cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or out_h)
+    if out_w < _cap_w or out_h < _cap_h:
+        LiveDebugger.log("DOWNSCALE", f"Downscaling {_cap_w}x{_cap_h} -> {out_w}x{out_h} (INTER_AREA anti-aliased). The restored video will be at the target resolution.", level="INFO", module="VIDEO")
 
-    # ── Block grid (lossless: last block absorbs edge pixels) ────────
-    all_blocks = get_blocks(out_w, out_h, cols, rows)  # exactly cols*rows entries
-    n_blocks = len(all_blocks)                          # == cols * rows
+    # ── Block grid (lossless: last block absorbs edge pixels, or macroblock-aligned) ──
+    grid_align = parse_grid_align(options.get('grid_align'))
+    _has_zones = bool(
+        options.get('patch_segments')
+        or options.get('patch_roi')
+        or (reverse and options.get('optical_markers'))
+    )
+    _expand_gb = bool(guard_band > 0 and proc_vid and not _has_zones)
+    if reverse and _expand_gb:
+        in_w, in_h = out_w, out_h
+        out_w, out_h = guard_band_orig_size(in_w, in_h, cols, rows, guard_band)
+    else:
+        in_w, in_h = out_w, out_h
+
+    _use_aligned = (
+        grid_align > 0
+        and proc_vid
+        and not options.get('center')
+        and not options.get('patch_segments')
+        and not options.get('patch_roi')
+    )
+    if _use_aligned:
+        all_blocks = get_aligned_blocks(out_w, out_h, cols, rows, align=grid_align)
+        eff_cols = max(1, min(cols, out_w // grid_align)) if out_w >= grid_align else cols
+        eff_rows = max(1, min(rows, out_h // grid_align)) if out_h >= grid_align else rows
+        if all_blocks:
+            _bw = all_blocks[0][2] - all_blocks[0][0]
+            _bh = all_blocks[0][3] - all_blocks[0][1]
+            LiveDebugger.log("GRID_ALIGN", f"Macroblock-aligned grid ({grid_align}px): {len(all_blocks)} uniform {_bw}x{_bh} blocks on {out_w}x{out_h}", level="INFO", module="VIDEO")
+    else:
+        all_blocks = get_blocks(out_w, out_h, cols, rows)  # exactly cols*rows entries
+        eff_cols, eff_rows = cols, rows
+    n_blocks = len(all_blocks)
+
+    if _expand_gb:
+        enc_w, enc_h = guard_band_frame_size(out_w, out_h, eff_cols, eff_rows, guard_band)
+        enc_blocks = expand_blocks_with_guard_band(all_blocks, eff_cols, guard_band)
+        LiveDebugger.log("GUARD_BAND", f"Tile guard band ({guard_band}px): {out_w}x{out_h} <-> {enc_w}x{enc_h}", level="INFO", module="VIDEO")
+    else:
+        enc_w, enc_h = out_w, out_h
+        enc_blocks = all_blocks
+    read_w, read_h = (enc_w, enc_h) if reverse else (out_w, out_h)
+    pipe_w, pipe_h = (out_w, out_h) if reverse else (enc_w, enc_h)
 
     dest_to_src = {idx: idx for idx in range(n_blocks)}
 
@@ -989,6 +1221,16 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     # Calculate inner columns/rows for central video scrambling
     cols_inner, rows_inner = center_inner_grid(cols, rows, center_size)
     center_blocks = get_blocks(cw, ch, cols_inner, rows_inner)
+    if _expand_gb:
+        enc_center_blocks = expand_blocks_with_guard_band(center_blocks, cols_inner, guard_band)
+        _c_start = (cols - cols_inner) // 2
+        _r_start = (rows - rows_inner) // 2
+        cx1_enc, cy1_enc = enc_blocks[_r_start * cols + _c_start][0], enc_blocks[_r_start * cols + _c_start][1]
+        cx2_enc, cy2_enc = enc_blocks[(_r_start + rows_inner - 1) * cols + (_c_start + cols_inner - 1)][2], enc_blocks[(_r_start + rows_inner - 1) * cols + (_c_start + cols_inner - 1)][3]
+        cw_enc, ch_enc = cx2_enc - cx1_enc, cy2_enc - cy1_enc
+    else:
+        enc_center_blocks = center_blocks
+        cx1_enc, cy1_enc, cx2_enc, cy2_enc, cw_enc, ch_enc = cx1, cy1, cx2, cy2, cw, ch
 
     # Setup central video tile scrambling
     dest_to_src_center = {idx: idx for idx in range(cols_inner * rows_inner)}
@@ -1086,7 +1328,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     # Auto-detect optical markers in video if key indicates markers but no explicit ROI was in the key
     if reverse and options.get('optical_markers') and not global_roi and not patch_segments_cfg:
         LiveDebugger.log("MARKER_DETECT", f"Optical marker tag found in key (|opt_{placement[:3]}). Auto-scanning video for markers across timeline...", level="INFO", module="VIDEO")
-        probe_cap = cv2.VideoCapture(input_path)
+        probe_cap = _open_video_reader(input_path)
         if probe_cap.isOpened():
             tot_p = int(probe_cap.get(cv2.CAP_PROP_FRAME_COUNT))
             sample_count = min(30, tot_p) if tot_p > 0 else 10
@@ -1095,7 +1337,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
             def _scan_timeline(plc):
                 found = []
                 cur_idx = 0
-                cap = cv2.VideoCapture(input_path)
+                cap = _open_video_reader(input_path)
                 try:
                     while cur_idx < tot_p:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, cur_idx)
@@ -1246,7 +1488,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     frame_step_c = 1.0
     wants_center = bool(options.get('center')) or bool(segment_lookup)
     if wants_center and not reverse and options.get('center_path'):
-        cap_center = cv2.VideoCapture(options['center_path'])
+        cap_center = _open_video_reader(options['center_path'])
         fps_c = cap_center.get(cv2.CAP_PROP_FPS) or 30.0
         total_frames_c = int(cap_center.get(cv2.CAP_PROP_FRAME_COUNT))
         if total_frames_c <= 0:
@@ -1335,7 +1577,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
 
     # ── FFmpeg output writers ────────────────────────────────────────
     cmd = [ffmpeg_exe, '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
-           '-s', f'{out_w}x{out_h}', '-pix_fmt', 'bgr24', '-r', str(fps), '-i', '-']
+           '-s', f'{pipe_w}x{pipe_h}', '-pix_fmt', 'bgr24', '-r', str(fps), '-i', '-']
     if has_audio:
         cmd.extend(['-i', temp_aud])
 
@@ -1365,7 +1607,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
         elif 'prores' in (chosen_codec or '').lower():
             LiveDebugger.log("AUTO_QUALITY", "ProRes ignores the bitrate (fixed profile): the size target cannot be met exactly", level="WARNING", module="VIDEO")
         else:
-            LiveDebugger.log("AUTO_QUALITY", f"Size target rate control: CBR {options.get('vid_bitrate')} (the budget is spent, not capped)", level="INFO", module="VIDEO")
+            LiveDebugger.log("AUTO_QUALITY", f"Size target rate control: CRF + maxrate {options.get('vid_bitrate')} (capped quality)", level="INFO", module="VIDEO")
     cmd.extend(enc_args)
 
     if has_audio:
@@ -1386,7 +1628,11 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     # Optional Center writer for Decryption
     proc_center = None
     center_w, center_h = cw, ch
-    if reverse and options.get('center'):
+    if center_w % 2 or center_h % 2:
+        center_w = max(2, int(round(center_w / 2.0)) * 2)
+        center_h = max(2, int(round(center_h / 2.0)) * 2)
+        LiveDebugger.log("DIM_EVEN_CENTER", f"Center output dimensions normalized to {center_w}x{center_h}", level="DEBUG", module="VIDEO")
+    if reverse and options.get('center') and not _packed:
         base, ext = os.path.splitext(output_path)
         output_path_center = f"{base}_center{ext}"
         has_center_aud_out = os.path.exists(temp_center_aud_out)
@@ -1491,7 +1737,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
             Runs at most once per loss episode (see _was_active flags).
             """
             try:
-                fcap = cv2.VideoCapture(input_path)
+                fcap = _open_video_reader(input_path)
                 if not fcap.isOpened():
                     return
                 try:
@@ -1522,7 +1768,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                 canvas[cyo:cyo + ch, cxo:cxo + cw] = fr[fyo:fyo + ch, fxo:fxo + cw]
                                 fr = canvas
                             else:
-                                fr = cv2.resize(fr, (out_w, out_h))
+                                fr = _resize_frame(fr, out_w, out_h)
                         return fr
 
                     res = forensic_marker_window(
@@ -1569,17 +1815,17 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                 last_outer_frame = frame
 
             # ── Resize outer frame if needed ─────────────────────────────
-            if frame is not None and (out_w != frame.shape[1] or out_h != frame.shape[0]):
+            if frame is not None and (read_w != frame.shape[1] or read_h != frame.shape[0]):
                 if no_scale:
-                    canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
-                    orig_h, orig_w = frame.shape[:2]
-                    copy_w, copy_h = min(out_w, orig_w), min(out_h, orig_h)
-                    cxo, cyo = (out_w - copy_w) // 2, (out_h - copy_h) // 2
-                    fxo, fyo = (orig_w - copy_w) // 2, (orig_h - copy_h) // 2
+                    canvas = np.zeros((read_h, read_w, 3), dtype=np.uint8)
+                    _orig_fh, _orig_fw = frame.shape[:2]
+                    copy_w, copy_h = min(read_w, _orig_fw), min(read_h, _orig_fh)
+                    cxo, cyo = (read_w - copy_w) // 2, (read_h - copy_h) // 2
+                    fxo, fyo = (_orig_fw - copy_w) // 2, (_orig_fh - copy_h) // 2
                     canvas[cyo:cyo+copy_h, cxo:cxo+copy_w] = frame[fyo:fyo+copy_h, fxo:fxo+copy_w]
                     frame = canvas
                 else:
-                    frame = cv2.resize(frame, (out_w, out_h))
+                    frame = _resize_frame(frame, read_w, read_h)
 
             # Determine if current frame timestamp falls in a patch segment
             current_sec = frame_count / fps
@@ -1604,9 +1850,11 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
 
             if proc_vid and is_in_patch:
                 if options.get('center'):
-                    _zc_dec = bool(reverse and options.get('center_in_zone', True)
+                    # Packed is a fixed-center composite only: zones are ignored
+                    # (the nested Zone+Center pipeline would re-scramble layers).
+                    _zc_dec = bool(reverse and not _packed and options.get('center_in_zone', True)
                                    and (segment_lookup or discovered_zones or options.get('optical_markers')))
-                    _zc_enc = bool(not reverse and options.get('center_in_zone', True)
+                    _zc_enc = bool(not reverse and not _packed and options.get('center_in_zone', True)
                                    and segment_lookup and cap_center)
                     if _zc_dec:
                         # Zone+Center decrypt with a regular center-video pipeline
@@ -1663,7 +1911,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                 if _in_first:
                                     patch = inpaint_optical_markers(patch, 0, 0, zw, zh, placement='inside')
                                 restored_zone, clean_center = _decrypt_zone_nested(
-                                    patch, cols, rows, center_size, seed, video_encrypt_mode)
+                                    patch, cols, rows, center_size, seed, video_encrypt_mode,
+                                    color_invert=color_invert, guard_band=guard_band)
                                 new_frame[py1:py2, px1:px2] = restored_zone
                                 if options.get('optical_markers') and not _in_first:
                                     new_frame = inpaint_optical_markers(new_frame, px1, py1, px2, py2, placement=placement)
@@ -1723,7 +1972,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                 if center_patch is not None:
                                     new_zone = _encrypt_zone_nested(
                                         zone_bg, center_patch, cols, rows,
-                                        center_size, seed, video_encrypt_mode)
+                                        center_size, seed, video_encrypt_mode,
+                                        color_invert=color_invert, guard_band=guard_band)
                                     new_frame[py1:py2, px1:px2] = new_zone
                                 else:
                                     s_blocks = seg.get("blocks")
@@ -1735,9 +1985,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                             dx1, dy1, dx2, dy2 = s_blocks[i]
                                             tile = frame[sy1:sy2, sx1:sx2]
                                             dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                            if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                                tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                            new_frame[dy1:dy2, dx1:dx2] = tile
+                                            new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                                tile, dw_blk, dh_blk, guard_band, shrink_to_fit=True)
 
                                 if options.get('optical_markers'):
                                     new_frame, _ = stamp_optical_markers(new_frame, px1, py1, px2, py2, placement=placement)
@@ -1757,52 +2006,75 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                         # ── Decrypt / restore outer background ───────────
                         restored_frame = np.zeros((out_h, out_w, 3), dtype=np.uint8)
                         if video_encrypt_mode in ['external', 'both']:
+                            outer_inv_mask = seeded_invert_mask(N_outer, seed) if color_invert == 'blocks' else None
                             for j in range(N_outer):
                                 idx = shuffled_outer[j]
-                                dx1, dy1, dx2, dy2 = all_blocks[idx]
+                                dx1, dy1, dx2, dy2 = enc_blocks[idx]
                                 tile = frame[dy1:dy2, dx1:dx2]
+                                if color_invert == 'full' or (outer_inv_mask is not None and outer_inv_mask[j]):
+                                    tile = cv2.bitwise_not(tile)
                                 x1, y1, x2, y2 = src_blocks_outer[j]
-                                tile_resized = cv2.resize(tile, (x2 - x1, y2 - y1))
-                                restored_frame[y1:y2, x1:x2] = tile_resized
+                                restored_frame[y1:y2, x1:x2] = strip_tile_guard_band(
+                                    tile, x2 - x1, y2 - y1, guard_band if _expand_gb else 0)
+                        elif _expand_gb:
+                            for idx in outer_indices:
+                                sx1, sy1, sx2, sy2 = enc_blocks[idx]
+                                dx1, dy1, dx2, dy2 = all_blocks[idx]
+                                restored_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                                    frame[sy1:sy2, sx1:sx2], dx2 - dx1, dy2 - dy1, guard_band)
                         else:
                             restored_frame = frame.copy()
 
                         # ── Decrypt / restore center video frame ─────────
-                        center_frame = frame[cy1:cy2, cx1:cx2]
+                        center_frame = frame[cy1_enc:cy2_enc, cx1_enc:cx2_enc]
                         if video_encrypt_mode in ['center', 'both']:
+                            center_inv_mask = seeded_invert_mask(cols_inner * rows_inner, seed) if color_invert == 'blocks' else None
                             unscrambled_c = np.zeros((ch, cw, 3), dtype=np.uint8)
                             for i in range(cols_inner * rows_inner):
                                 t_idx = dest_to_src_center[i]
-                                sx1, sy1, sx2, sy2 = center_blocks[t_idx]
+                                sx1, sy1, sx2, sy2 = enc_center_blocks[t_idx]
                                 dx1, dy1, dx2, dy2 = center_blocks[i]
                                 tile = center_frame[sy1:sy2, sx1:sx2]
+                                if color_invert == 'full' or (center_inv_mask is not None and center_inv_mask[i]):
+                                    tile = cv2.bitwise_not(tile)
                                 dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                    tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                unscrambled_c[dy1:dy2, dx1:dx2] = tile
+                                unscrambled_c[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                                    tile, dw_blk, dh_blk, guard_band if _expand_gb else 0)
                             center_frame_to_write = unscrambled_c
                         else:
                             center_frame_to_write = center_frame
 
-                        write_pipe_frame(proc, restored_frame.tobytes())
-                        if proc_center:
-                            center_out = cv2.resize(center_frame_to_write, (cw, ch))
-                            write_pipe_frame(proc_center, center_out.tobytes())
+                        if _packed:
+                            # Packed decrypt: zoom the untouched inner video to
+                            # the full frame — it is the ONLY output (no cover
+                            # restore, no separate _center file).
+                            zoomed = _resize_frame(center_frame, out_w, out_h)
+                            write_pipe_frame(proc, zoomed.tobytes())
+                        else:
+                            write_pipe_frame(proc, restored_frame.tobytes())
+                            if proc_center:
+                                center_out = cv2.resize(center_frame_to_write, (cw, ch))
+                                write_pipe_frame(proc_center, center_out.tobytes())
                     else:
                         # ── Encrypt outer background ──────────────────────
-                        new_frame = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+                        new_frame = np.zeros((enc_h, enc_w, 3), dtype=np.uint8)
                         if video_encrypt_mode in ['external', 'both']:
+                            outer_inv_mask = seeded_invert_mask(N_outer, seed) if color_invert == 'blocks' else None
                             for j in range(N_outer):
                                 x1, y1, x2, y2 = src_blocks_outer[j]
                                 tile = frame[y1:y2, x1:x2]
+                                if color_invert == 'full' or (outer_inv_mask is not None and outer_inv_mask[j]):
+                                    tile = cv2.bitwise_not(tile)
                                 idx = shuffled_outer[j]
-                                dx1, dy1, dx2, dy2 = all_blocks[idx]
-                                tile_resized = cv2.resize(tile, (dx2 - dx1, dy2 - dy1))
-                                new_frame[dy1:dy2, dx1:dx2] = tile_resized
+                                dx1, dy1, dx2, dy2 = enc_blocks[idx]
+                                new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                    tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
                         else:
                             for idx in outer_indices:
-                                dx1, dy1, dx2, dy2 = all_blocks[idx]
-                                new_frame[dy1:dy2, dx1:dx2] = frame[dy1:dy2, dx1:dx2]
+                                sx1, sy1, sx2, sy2 = all_blocks[idx]
+                                dx1, dy1, dx2, dy2 = enc_blocks[idx]
+                                new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                    frame[sy1:sy2, sx1:sx2], dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
 
                         # ── Read center video frame (FPS step accumulation) ─
                         if cap_center:
@@ -1833,22 +2105,26 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                             accumulated_c += frame_step_c
 
                             if frame_c is not None:
-                                frame_c_resized = cv2.resize(frame_c, (cw, ch))
+                                frame_c_resized = _resize_frame(frame_c, cw, ch)
 
                                 if video_encrypt_mode in ['center', 'both']:
-                                    scrambled_c = np.zeros((ch, cw, 3), dtype=np.uint8)
+                                    center_inv_mask = seeded_invert_mask(cols_inner * rows_inner, seed) if color_invert == 'blocks' else None
+                                    scrambled_c = np.zeros((ch_enc, cw_enc, 3), dtype=np.uint8)
                                     for i in range(cols_inner * rows_inner):
                                         t_idx = dest_to_src_center[i]
                                         sx1, sy1, sx2, sy2 = center_blocks[t_idx]
-                                        dx1, dy1, dx2, dy2 = center_blocks[i]
+                                        dx1, dy1, dx2, dy2 = enc_center_blocks[i]
                                         tile = frame_c_resized[sy1:sy2, sx1:sx2]
+                                        if color_invert == 'full' or (center_inv_mask is not None and center_inv_mask[t_idx]):
+                                            tile = cv2.bitwise_not(tile)
                                         dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                        if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                            tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                        scrambled_c[dy1:dy2, dx1:dx2] = tile
+                                        scrambled_c[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                            tile, dw_blk, dh_blk, guard_band if _expand_gb else 0)
                                     frame_c_resized = scrambled_c
+                                elif _expand_gb:
+                                    frame_c_resized = _resize_frame(frame_c_resized, cw_enc, ch_enc)
 
-                                new_frame[cy1:cy2, cx1:cx2] = frame_c_resized
+                                new_frame[cy1_enc:cy2_enc, cx1_enc:cx2_enc] = frame_c_resized
 
                         write_pipe_frame(proc, new_frame.tobytes())
                 else:
@@ -1914,9 +2190,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                     dx1, dy1, dx2, dy2 = s_blocks[i]
                                     tile = frame[sy1:sy2, sx1:sx2]
                                     dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                    if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                        tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                    new_frame[dy1:dy2, dx1:dx2] = tile
+                                    new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
 
                                 px1, py1, px2, py2 = z["pixel_roi"]
                                 new_frame = inpaint_optical_markers(new_frame, px1, py1, px2, py2, placement=placement)
@@ -1975,7 +2249,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                         zone_bg = cv2.resize(zone_bg, (zw, zh))
                                     new_zone = _encrypt_zone_nested(
                                         zone_bg, center_patch, cols, rows,
-                                        center_size, seed, video_encrypt_mode)
+                                        center_size, seed, video_encrypt_mode,
+                                        color_invert=color_invert, guard_band=guard_band)
                                     new_frame[py1:py2, px1:px2] = new_zone
                                 else:
                                     # Standard zone scramble (scrambling background inside zone)
@@ -1987,9 +2262,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                         dx1, dy1, dx2, dy2 = s_blocks[i]
                                         tile = frame[sy1:sy2, sx1:sx2]
                                         dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                        if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                            tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                        new_frame[dy1:dy2, dx1:dx2] = tile
+                                        new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                            tile, dw_blk, dh_blk, guard_band, shrink_to_fit=True)
 
                                 # Stamp corner optical markers if configured
                                 if options.get('optical_markers'):
@@ -2035,15 +2309,16 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                     except Exception:
                                         src_img = frame
                             new_frame = frame.copy()
+                            _opt_inv_mask = seeded_invert_mask(n_s_blocks, seed) if color_invert == 'blocks' else None
                             for i in range(n_s_blocks):
                                 t_idx = s_mapping[i]
                                 sx1, sy1, sx2, sy2 = s_blocks[t_idx]
                                 dx1, dy1, dx2, dy2 = s_blocks[i]
                                 tile = src_img[sy1:sy2, sx1:sx2]
+                                if color_invert == 'full' or (_opt_inv_mask is not None and _opt_inv_mask[i]):
+                                    tile = cv2.bitwise_not(tile)
                                 dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                    tile = cv2.resize(tile, (dw_blk, dh_blk))
-                                new_frame[dy1:dy2, dx1:dx2] = tile
+                                new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
                             write_pipe_frame(proc, new_frame.tobytes())
                         else:
                             write_pipe_frame(proc, frame.tobytes())
@@ -2054,15 +2329,20 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                         s_mapping = matched_seg["mapping"]
                         n_s_blocks = len(s_blocks)
                         new_frame = frame.copy()
+                        _roi_inv_mask = seeded_invert_mask(n_s_blocks, seed) if color_invert == 'blocks' else None
                         for i in range(n_s_blocks):
                             t_idx = s_mapping[i]
                             sx1, sy1, sx2, sy2 = s_blocks[t_idx]
                             dx1, dy1, dx2, dy2 = s_blocks[i]
                             tile = frame[sy1:sy2, sx1:sx2]
+                            if color_invert == 'full' or (_roi_inv_mask is not None and _roi_inv_mask[i if reverse else t_idx]):
+                                tile = cv2.bitwise_not(tile)
                             dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                            if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                tile = cv2.resize(tile, (dw_blk, dh_blk))
-                            new_frame[dy1:dy2, dx1:dx2] = tile
+                            if reverse:
+                                new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
+                            else:
+                                new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                    tile, dw_blk, dh_blk, guard_band, shrink_to_fit=True)
 
                         # Optical markers (int(round()): stamp/inpaint zone must
                         # equal the descramble grid zone — see image_processor).
@@ -2089,16 +2369,30 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
 
                         write_pipe_frame(proc, new_frame.tobytes())
                     else:
-                        new_frame = frame.copy()
-                        for i in range(n_blocks):
-                            t_idx = dest_to_src[i]
-                            sx1, sy1, sx2, sy2 = all_blocks[t_idx]
-                            dx1, dy1, dx2, dy2 = all_blocks[i]
-                            tile = frame[sy1:sy2, sx1:sx2]
-                            dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                            if tile.shape[1] != dw_blk or tile.shape[0] != dh_blk:
-                                tile = cv2.resize(tile, (dw_blk, dh_blk))
-                            new_frame[dy1:dy2, dx1:dx2] = tile
+                        if reverse:
+                            new_frame = frame[0:out_h, 0:out_w].copy() if _expand_gb else frame.copy()
+                            _full_inv_mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
+                            for i in range(n_blocks):
+                                t_idx = dest_to_src[i]
+                                sx1, sy1, sx2, sy2 = enc_blocks[t_idx]
+                                dx1, dy1, dx2, dy2 = all_blocks[i]
+                                tile = frame[sy1:sy2, sx1:sx2]
+                                if color_invert == 'full' or (_full_inv_mask is not None and _full_inv_mask[i]):
+                                    tile = cv2.bitwise_not(tile)
+                                new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                                    tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+                        else:
+                            new_frame = np.zeros((enc_h, enc_w, 3), dtype=np.uint8) if _expand_gb else frame.copy()
+                            _full_inv_mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
+                            for i in range(n_blocks):
+                                t_idx = dest_to_src[i]
+                                sx1, sy1, sx2, sy2 = all_blocks[t_idx]
+                                dx1, dy1, dx2, dy2 = enc_blocks[i]
+                                tile = frame[sy1:sy2, sx1:sx2]
+                                if color_invert == 'full' or (_full_inv_mask is not None and _full_inv_mask[t_idx]):
+                                    tile = cv2.bitwise_not(tile)
+                                new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                    tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
                         write_pipe_frame(proc, new_frame.tobytes())
 
             else:
@@ -2149,6 +2443,26 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                     os.remove(output_path_center)
                 except Exception:
                     pass
+
+    if frame_count == 0:
+        # A decoded-but-empty stream used to leave a zero-byte file behind while
+        # the job still reported success. Never hand that to the user.
+        bad_outputs = [output_path]
+        if reverse and options.get('center'):
+            _base, _ext = os.path.splitext(output_path)
+            bad_outputs.append(f"{_base}_center{_ext}")
+        for bad_path in bad_outputs:
+            if os.path.exists(bad_path):
+                try:
+                    os.remove(bad_path)
+                except Exception:
+                    pass
+        raise RuntimeError(
+            f"No frames could be decoded from '{os.path.basename(input_path)}'; "
+            "the output would be empty (OpenCV and PyAV both failed)."
+        )
+    if 0 < frame_count < output_total_frames:
+        LiveDebugger.log("VIDEO_SHORT_READ", f"Only {frame_count}/{output_total_frames} frames were decoded from '{os.path.basename(input_path)}'; output may be shorter than the source.", level="WARNING", module="VIDEO")
 
     progress_dict[task_id] = 100
 

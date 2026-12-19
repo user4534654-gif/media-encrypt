@@ -23,6 +23,58 @@ def seeded_shuffle(arr, seed):
         arr[i], arr[r] = arr[r], arr[i]
     return arr
 
+
+def normalize_color_invert(value):
+    """Normalize color inversion mode: 'off', 'full', or 'blocks'."""
+    if value is None or value is False:
+        return 'off'
+    s = str(value).strip().lower()
+    if s in ('full', 'all', '1', 'true'):
+        return 'full'
+    if s in ('blocks', 'blk', '50', 'random'):
+        return 'blocks'
+    return 'off'
+
+
+def seeded_invert_mask(n, seed):
+    """Deterministic 50/50 per-block boolean mask derived from `seed` (matches JS)."""
+    rng_state = (int(seed) ^ 0x9E3779B9) & 0xFFFFFFFF
+    mask = []
+    for _ in range(int(n)):
+        rng_state = (rng_state * 1103515245 + 12345) & 0xFFFFFFFF
+        mask.append(((rng_state >> 16) & 1) == 1)
+    return mask
+
+
+def pad_tile_guard_band(tile, dst_w, dst_h, pad, shrink_to_fit=False):
+    """Resize/pad a tile with `pad` replicated border pixels on all 4 sides.
+
+    - shrink_to_fit=False (full-frame / center): `tile` is resized to the inner
+      core `(dst_w - 2*pad, dst_h - 2*pad)` if needed, then padded by `pad` via
+      BORDER_REPLICATE to `(dst_w, dst_h)`.
+    - shrink_to_fit=True (fixed-size ROI / zone): shrinks `tile` into
+      `(dst_w - 2*pad, dst_h - 2*pad)` so the padded cell still fits `(dst_w, dst_h)`.
+    """
+    if pad <= 0 or dst_w <= 2 * pad or dst_h <= 2 * pad:
+        if tile.shape[1] != dst_w or tile.shape[0] != dst_h:
+            return cv2.resize(tile, (dst_w, dst_h))
+        return tile
+    core_w = dst_w - 2 * pad
+    core_h = dst_h - 2 * pad
+    if tile.shape[1] != core_w or tile.shape[0] != core_h:
+        interp = cv2.INTER_AREA if shrink_to_fit and (core_w < tile.shape[1] or core_h < tile.shape[0]) else cv2.INTER_LINEAR
+        tile = cv2.resize(tile, (core_w, core_h), interpolation=interp)
+    return cv2.copyMakeBorder(tile, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+
+
+def strip_tile_guard_band(tile, dst_w, dst_h, pad):
+    """Crop `pad` guard-band pixels from all 4 sides of `tile`, then fit `(dst_w, dst_h)`."""
+    if pad > 0 and tile.shape[1] > 2 * pad and tile.shape[0] > 2 * pad:
+        tile = tile[pad:-pad, pad:-pad]
+    if tile.shape[1] != dst_w or tile.shape[0] != dst_h:
+        return cv2.resize(tile, (dst_w, dst_h))
+    return tile
+
 # ── Key Compression & QR Code Utilities ─────────────────────────────────────
 
 def compress_key(key_str, extra_payload=None):

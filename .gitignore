@@ -2,14 +2,30 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+.venv/
+venv/
 
 # Runtime storage (created when the app runs)
 media_encrypt_vault/
+
+# Test reports, logs, and generated scratch media
+strict_report.json
+quick_test.log
+*.log
+scratch_test_media_img/
+scratch/test_tmp/
+scratch/*.mp4
+scratch/*.wav
+scratch/*.svg
+scratch/*.png
 
 # Build artifacts
 build/
 dist/
 *.spec.bak
 
-# Local launcher (personal, not for GitHub)
+# OS / Local
+.DS_Store
+Thumbs.db
 start_local.bat
