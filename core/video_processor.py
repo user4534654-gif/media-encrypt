@@ -355,12 +355,10 @@ def build_video_encoder_args(chosen_codec, vid_bitrate, vid_preset, spatial_mode
     the fixed bitrate into constrained VBR (-b:v avg -maxrate max -bufsize
     2*max); in 'zone'/'tiles' modes the peak becomes the maxrate ceiling.
 
-    size_target: the bitrate comes from an Auto Quality size target, so the
-    budget must be SPENT, not treated as a ceiling. Plain ABR undershoots
-    badly on scrambled content (measured: 219k spent for a 330k request),
-    which would make the file smaller than the requested target. The capped
-    ABR is therefore switched to CBR (x264/x265 get their CBR HRD mode,
-    every other encoder gets the -minrate floor).
+    size_target: the bitrate comes from an Auto Quality plan (Smart Auto or
+    Target Size %). Uses Constrained CRF (CRF + maxrate/bufsize ceiling) so
+    simple scenes save bits while complex scrambled scenes stay bounded under
+    the budget instead of ballooning.
 
     scramble_tune: measured scramble preset (experiments/scramble_codec_study.py):
       libx264 -> no-deblock + psy=0 + tune ssim + chromaoffset -2 (+3.6 dB);
@@ -453,7 +451,7 @@ def build_video_encoder_args(chosen_codec, vid_bitrate, vid_preset, spatial_mode
             elif is_h265:
                 args.extend(['-crf', '22', '-maxrate', b_val, '-bufsize', buf_val])
             elif is_vp9:
-                args.extend(['-crf', '24', '-b:v', b_val])
+                args.extend(['-crf', '24', '-b:v', b_val, '-maxrate', b_val, '-bufsize', buf_val])
             elif is_av1:
                 args.extend(['-crf', '28', '-b:v', '0', '-maxrate', b_val, '-bufsize', buf_val])
             else:

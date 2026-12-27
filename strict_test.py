@@ -539,6 +539,74 @@ def t9_center_guard_band_quality(tmp):
     return {"enc_dim": f"{ew}x{eh}", "outer_ssim": round(outer_ssim, 3), "center_ssim": round(center_ssim, 3)}
 
 
+# --------------------------------------------------------------------------
+# T10: blue upload buttons + full-frame image Select Spatial Zone
+# --------------------------------------------------------------------------
+def t10_full_zone_and_upload_ui(tmp):
+    root = os.path.dirname(os.path.abspath(__file__))
+    # A. process.js: 0 is a valid coordinate — never collapse it with `||`.
+    js_path = os.path.join(root, "static", "js", "process.js")
+    with open(js_path, "r", encoding="utf-8") as f:
+        js = f.read()
+    assert "parseFloat(document.getElementById('imgCoordX1').value) || 0.20" not in js, \
+        "image ROI x1=0 still collapses to 0.20 (Full Frame becomes 64%)"
+    assert "Number.isFinite" in js, "image ROI parser must guard with Number.isFinite"
+    patch_js = os.path.join(root, "static", "js", "patch.js")
+    with open(patch_js, "r", encoding="utf-8") as f:
+        assert "coord('imgCoordX1', 0)" in f.read()
+
+    # B. All file pickers are blue Upload {type} buttons wrapping a hidden input.
+    templates = [
+        "upload.html", "video_studio.html", "image_studio.html",
+        "audio_studio.html", "decrypt_studio.html",
+        "visual_preview.html", "audio_timeline.html",
+    ]
+    pickers = 0
+    for name in templates:
+        with open(os.path.join(root, "templates", "components", name), "r", encoding="utf-8") as f:
+            tpl = f.read()
+        for m in __import__("re").finditer(r'<input\s+type="file"[^>]*>', tpl):
+            if 'id="qrFileInput"' in m.group(0):
+                continue  # hidden QR decoder input, not an upload button
+            assert 'class="ios-upload-input"' in m.group(0), \
+                f"{name}: file input is not inside a blue upload button: {m.group(0)}"
+            assert 'ios-btn-blue ios-upload-btn' in tpl, f"{name}: missing blue upload button class"
+            pickers += 1
+        assert "ios-btn-blue ios-upload-btn" in tpl or name in ("visual_preview.html", "audio_timeline.html")
+    assert pickers >= 10, f"expected 10+ upload buttons, found {pickers}"
+
+    # C. Full-frame Selective Spatial Zone on an image must cover all borders.
+    W, H, C, R = 120, 120, 8, 8
+    orig = np.zeros((H, W, 3), dtype=np.uint8)
+    bw, bh = W // C, H // R
+    for r in range(R):
+        for c in range(C):
+            orig[r * bh:(r + 1) * bh, c * bw:(c + 1) * bw] = (
+                (r * 29) % 256, (c * 31) % 256, ((r + c) * 19) % 256
+            )
+    pin = os.path.join(tmp, "fullroi_in.png")
+    penc = os.path.join(tmp, "fullroi_enc.png")
+    pdec = os.path.join(tmp, "fullroi_dec.png")
+    cv2.imwrite(pin, orig)
+    opts = {"process_video": True, "process_audio": False, "reverse": False,
+            "cols": C, "rows": R, "seed": 4242, "export_svg": False,
+            "patch_roi": [0.0, 0.0, 1.0, 1.0], "roi_invert": False}
+    process_image_file(pin, penc, dict(opts), {}, "t10_enc")
+    enc = cv2.imread(penc)
+    changed = np.any(enc != orig, axis=2)
+    coverage = float(changed.mean())
+    assert coverage > 0.95, f"full-frame zone covered only {coverage*100:.1f}%"
+    # All 4 border strips (10px) must be scrambled — [0.2,0.2,1,1] fails this.
+    strips = [meanabs(enc[:10, :], orig[:10, :]), meanabs(enc[-10:, :], orig[-10:, :]),
+              meanabs(enc[:, :10], orig[:, :10]), meanabs(enc[:, -10:], orig[:, -10:])]
+    assert min(strips) > 5.0, f"full-frame zone left a border untouched: {strips}"
+    process_image_file(penc, pdec, dict(opts, reverse=True), {}, "t10_dec")
+    dec_diff = meanabs(cv2.imread(pdec), orig)
+    assert dec_diff == 0.0, f"full-frame zone decrypt not bit-exact: {dec_diff}"
+    return {"upload_buttons": pickers, "full_frame_coverage_pct": round(coverage * 100, 1),
+            "border_min_diff": round(min(strips), 1), "dec_maxdiff": dec_diff}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="skip video test")
@@ -552,6 +620,7 @@ def main():
         check("T3 image checkerboard roundtrip + proofs", lambda: t3_image(tmp))
         check("T4 audio scramble/fidelity/wrong-key", lambda: t4_audio(tmp))
         check("T6 gridmap sidecar exactness", lambda: t6_gridmap(tmp))
+        check("T10 blue upload buttons + full-frame image zone", lambda: t10_full_zone_and_upload_ui(tmp))
         if args.fast:
             print("  [SKIP] T5 video (use without --fast to run)")
         else:

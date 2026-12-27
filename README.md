@@ -58,8 +58,8 @@ If you prefer to run the application from the source code, please follow these s
 
 ## 📸 Screenshots
 
-### 1. 
-(screenshot/screenshot1.png)
+### 1.
+![Screenshot 1](screenshot/screenshot1.png)
 
 ### 2.
-(screenshot/screenshot2.png)
+![Screenshot 2](screenshot/screenshot2.png)

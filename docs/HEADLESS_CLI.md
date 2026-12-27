@@ -59,6 +59,7 @@ only, audio → audio only. A config value still wins over that default.
 
 Covered fields include: `cols/rows/sid`, `enc_video/enc_audio`, `vid_format`,
 `img_format`, `aud_format`, `vid_codec`, `vid_preset`, `vid_bitrate`,
+`auto_quality_mode` (`smart|size`; default is `smart` — CRF + adaptive ceiling, up to +60% on H.264 encrypt and no headroom on decrypt — unless `--auto-quality-pct` is passed),
 `auto_quality_pct`, `vid_bitrate_envelope`, `spatial_compression_mode`,
 `zone_priority_strength`, `scramble_tune`, `grid_align` (`--grid-align off|8|16|32`), `guard_band` (`--guard-band off|0|1|2|4`), `color_invert` (`--color-invert off|full|blocks`), `use_gpu`, `resize_w/resize_h`,
 `no_scale`, `center_path`, `center_size`, `video_encrypt_mode`,

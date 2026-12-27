@@ -333,6 +333,30 @@ body.ios-linen-bg {
     text-shadow: 0 -1px 1px rgba(0,0,0,0.5);
 }
 
+/* Blue upload button wrapping a visually hidden file input (keeps native
+   file dialog, multiple selection, .files and change listeners intact). */
+.ios-upload-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 9px 12px;
+    font-size: 14px;
+    line-height: 1.2;
+}
+
+.ios-upload-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    border: 0;
+    opacity: 0;
+}
+
 .ios-btn-green {
     background: linear-gradient(to bottom, #89e365 0%, #2f9a0c 100%);
     border: 1px solid #206d06;
@@ -2126,7 +2150,8 @@ body.layout-mobile .ios-group-row div[style*="display: flex"] {
     flex-wrap: wrap;
 }
 
-body.layout-mobile .ios-file-input {
+body.layout-mobile .ios-file-input,
+body.layout-mobile .ios-upload-btn {
     min-width: 100%;
 }
 

@@ -9,13 +9,19 @@
     </div>
     <div class="ios-group-row">
         <label class="ios-label" id="uploadLabel">Upload Media Files (Batch Supported)</label>
-        <input type="file" id="mediaUpload" multiple class="ios-file-input">
+        <label class="ios-btn ios-btn-blue ios-upload-btn">
+            📤 Upload Media
+            <input type="file" id="mediaUpload" multiple class="ios-upload-input">
+        </label>
         <div class="file-list" id="fileList"></div>
     </div>
     
     <div class="ios-group-row hidden" id="centerVideoSection">
         <label class="ios-label" style="color: #007aff;">Upload Central Video/Image (1/4 size, untouched)</label>
-        <input type="file" id="centerVideoUpload" class="ios-file-input">
+        <label class="ios-btn ios-btn-blue ios-upload-btn">
+            📤 Upload Central Video/Image
+            <input type="file" id="centerVideoUpload" class="ios-upload-input">
+        </label>
         <div class="file-list" id="centerFileList"></div>
     </div>
     

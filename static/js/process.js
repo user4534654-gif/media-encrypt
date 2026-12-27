@@ -178,12 +178,15 @@ async function startBatch(action) {
             // Auto Quality: the bitrate is computed from the target output
             // size (percent of the input file size). 'auto' tells the
             // backend to resolve it; the percentage drives the plan.
-            const aq = (typeof getAutoQualityState === 'function') ? getAutoQualityState() : { enabled: false, pct: 0 };
+            const aq = (typeof getAutoQualityState === 'function') ? getAutoQualityState() : { enabled: false, mode: 'smart', pct: 0 };
             const isAutoBitrate = aq.enabled
                 || (document.getElementById('autoVidBitrate') ? document.getElementById('autoVidBitrate').checked : false);
             fd.append('vid_bitrate', isAutoBitrate ? 'auto' : document.getElementById('v_bit_slider').value + 'k');
             if (aq.enabled) {
-                fd.append('auto_quality_pct', String(aq.pct));
+                fd.append('auto_quality_mode', aq.mode || 'smart');
+                if (aq.mode === 'size') {
+                    fd.append('auto_quality_pct', String(aq.pct));
+                }
             }
             // Shaped dynamic wave (🌊 editor): {points:[start,mid,end],avg,max}.
             // Sent alongside vid_bitrate; the backend encodes constrained VBR
@@ -331,10 +334,16 @@ async function startBatch(action) {
             fd.append('color_invert', (imgAdvEl && imgAdvEl.checked && imgCiEl) ? imgCiEl.value : 'off');
             const enableZones = document.getElementById('imgEnableSpatialZones');
             if (enableZones && enableZones.checked) {
-                const x1 = parseFloat(document.getElementById('imgCoordX1').value) || 0.20;
-                const y1 = parseFloat(document.getElementById('imgCoordY1').value) || 0.20;
-                const x2 = parseFloat(document.getElementById('imgCoordX2').value) || 0.80;
-                const y2 = parseFloat(document.getElementById('imgCoordY2').value) || 0.80;
+                // 0 is a valid coordinate (Full Frame = [0,0,1,1]); only
+                // fall back when the field is empty or not a number.
+                const roiVal = (id, fallback) => {
+                    const v = parseFloat(document.getElementById(id).value);
+                    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
+                };
+                const x1 = roiVal('imgCoordX1', 0.20);
+                const y1 = roiVal('imgCoordY1', 0.20);
+                const x2 = roiVal('imgCoordX2', 0.80);
+                const y2 = roiVal('imgCoordY2', 0.80);
 
                 fd.append('patch_roi', JSON.stringify([x1, y1, x2, y2]));
                 fd.append('roi_invert', document.getElementById('imgRoiInvert').checked ? 'true' : 'false');

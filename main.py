@@ -223,7 +223,7 @@ def _build_size_target_plan(file_path, info, options):
     is never starved. Returns None when the size or the duration is
     unknown (the caller then keeps its legacy bitrate path).
     """
-    from core.auto_quality import plan_size_target, estimate_audio_kbps
+    from core.auto_quality import plan_size_target, plan_smart_auto, estimate_audio_kbps
     from core.metadata_prober import parse_bitrate_kbps
 
     try:
@@ -249,6 +249,17 @@ def _build_size_target_plan(file_path, info, options):
             floor_kbps = center_br or 0
         except Exception as e:
             LiveDebugger.log("AUTO_QUALITY_WARN", f"Center probe failed, no center bitrate floor: {e}", level="WARNING", module="HTTP")
+
+    aq_mode = str(options.get('auto_quality_mode') or '').strip().lower()
+    use_smart = (aq_mode == 'smart') or (aq_mode != 'size' and options.get('auto_quality_pct') is None)
+    if use_smart:
+        return plan_smart_auto(
+            in_bytes, duration,
+            codec=options.get('vid_codec'),
+            audio_kbps=audio_kbps,
+            floor_kbps=floor_kbps,
+            reverse=bool(options.get('reverse')),
+        )
 
     return plan_size_target(
         in_bytes, duration, options.get('auto_quality_pct'),
@@ -343,7 +354,9 @@ def resolve_auto_quality(file_path, options):
             LiveDebugger.log("AUTO_BR", f"Auto bitrate overridden by wave envelope (avg={_env_avg}k, max={_env.get('max')}k)", level="INFO", module="HTTP")
         else:
             plan = None
-            if options.get('auto_quality_pct') is not None:
+            aq_mode = str(options.get('auto_quality_mode') or '').strip().lower()
+            want_plan = (aq_mode in ('smart', 'size')) or (options.get('auto_quality_pct') is not None) or (aq_mode == '')
+            if want_plan:
                 try:
                     plan = _build_size_target_plan(file_path, info, options)
                 except Exception as e:
@@ -406,9 +419,10 @@ def report_auto_quality(out_path, options, module_name='HTTP'):
         actual = os.path.getsize(out_path)
         target = plan.get('target_bytes') or 0
         delta = ((actual - target) / target * 100.0) if target else 0.0
+        kind = 'ceiling' if plan.get('mode') == 'smart' else 'target'
         LiveDebugger.log(
             "AUTO_QUALITY",
-            f"Encoded size {actual / 1048576:.1f} MB vs target {target / 1048576:.1f} MB ({delta:+.1f}%)",
+            f"Encoded size {actual / 1048576:.1f} MB vs {kind} {target / 1048576:.1f} MB ({delta:+.1f}%)",
             level="INFO", module=module_name
         )
     except Exception as e:
@@ -763,9 +777,12 @@ def process_api():
             'outer_end_action': request.form.get('outer_end_action', 'stop'),
             'spatial_compression_mode': request.form.get('spatial_compression_mode', 'off'),
         }
-        # Auto Quality: the requested output-size delta (percent of the
-        # input file size). Only meaningful while the bitrate is 'auto' —
-        # see resolve_auto_quality().
+        # Auto Quality: 'smart' (CRF + adaptive ceiling) or 'size' (explicit % target).
+        # Set reverse before resolve_auto_quality so decrypt skips encrypt headroom.
+        options['reverse'] = (action == 'unscramble')
+        _aq_mode = (request.form.get('auto_quality_mode') or '').strip().lower()
+        if _aq_mode in ('smart', 'size'):
+            options['auto_quality_mode'] = _aq_mode
         if request.form.get('auto_quality_pct') is not None:
             try:
                 options['auto_quality_pct'] = int(request.form.get('auto_quality_pct'))

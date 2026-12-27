@@ -1022,10 +1022,14 @@ function updateImgRegionBoxDOM() {
 }
 
 function onManualImgCoordInput() {
-    let x1 = parseFloat(document.getElementById('imgCoordX1').value) || 0;
-    let y1 = parseFloat(document.getElementById('imgCoordY1').value) || 0;
-    let x2 = parseFloat(document.getElementById('imgCoordX2').value) || 1;
-    let y2 = parseFloat(document.getElementById('imgCoordY2').value) || 1;
+    const coord = (id, fallback) => {
+        const v = parseFloat(document.getElementById(id).value);
+        return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
+    };
+    let x1 = coord('imgCoordX1', 0);
+    let y1 = coord('imgCoordY1', 0);
+    let x2 = coord('imgCoordX2', 1);
+    let y2 = coord('imgCoordY2', 1);
 
     imgPatchBoxCoords = {
         x1: Math.max(0, Math.min(x1, x2 - 0.05)),

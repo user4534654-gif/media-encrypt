@@ -11,6 +11,21 @@ const AUTO_QUALITY_MAX_PCT = 100;
 const AUTO_QUALITY_MIN_KBPS = 100;
 const AUTO_QUALITY_MAX_KBPS = 25000;
 const AUTO_QUALITY_OVERHEAD_RATIO = 0.02;
+const SMART_AUTO_ENCRYPT_HEADROOM = 0.60;
+
+function smartAutoCodecMultiplier(codec) {
+    const c = String(codec || '').toLowerCase();
+    if (c.includes('x265') || c.includes('hevc') || c.includes('h265')) return 0.75;
+    if (c.includes('vp9') || c.includes('libvpx')) return 0.75;
+    if (c.includes('av1') || c.includes('libaom') || c.includes('svtav1')) return 0.65;
+    return 1.0;
+}
+
+function smartAutoPctForCodec(codec) {
+    const mult = smartAutoCodecMultiplier(codec);
+    const ratio = Math.max(1.0, (1.0 + SMART_AUTO_ENCRYPT_HEADROOM) * mult);
+    return Math.round((ratio - 1.0) * 100);
+}
 
 let autoQualityLastVideoKbps = 0;
 let vidQualityMode = 'auto';        // strictly 'auto' | 'manual'
@@ -36,9 +51,9 @@ function autoQualityPct() {
 
 function getAutoQualityState() {
     if (vidQualityMode === 'auto') {
-        return { enabled: true, pct: 0 };
+        return { enabled: true, mode: 'smart', pct: 0 };
     }
-    return { enabled: manualRateSource === 'size', pct: autoQualityPct() };
+    return { enabled: manualRateSource === 'size', mode: 'size', pct: autoQualityPct() };
 }
 
 // ── Mode switching ──────────────────────────────────────────────────────────
@@ -192,7 +207,14 @@ function autoQualitySource() {
 // split; this is the preview shown while the slider moves).
 function autoQualityAudioKbps() {
     const auto = document.getElementById('a_bit_auto');
-    if (auto && auto.checked) return 192;
+    if (auto && auto.checked) {
+        try {
+            const lb = window._lastBitrates || null;
+            const probed = lb && (lb.audioKbps || lb.audio_kbps);
+            if (probed && isFinite(probed) && probed > 0) return Math.round(probed);
+        } catch (e) {}
+        return 192;
+    }
     const el = document.getElementById('a_bit_slider');
     const v = el ? parseInt(el.value, 10) : 320;
     return isFinite(v) && v > 0 ? v : 192;
@@ -201,7 +223,10 @@ function autoQualityAudioKbps() {
 function autoQualityComputePlan() {
     const src = autoQualitySource();
     if (!src.sizeBytes || !src.durationSec || src.durationSec <= 0) return null;
-    const pct = autoQualityPct();
+    const isSmart = (vidQualityMode === 'auto');
+    const codecEl = document.getElementById('v_codec');
+    const codec = codecEl ? codecEl.value : 'libx264';
+    const pct = isSmart ? smartAutoPctForCodec(codec) : autoQualityPct();
     const targetBytes = Math.round(src.sizeBytes * (1 + pct / 100));
     const totalKbps = (targetBytes * 8) / src.durationSec / 1000;
     const overhead = totalKbps * AUTO_QUALITY_OVERHEAD_RATIO;
@@ -216,6 +241,8 @@ function autoQualityComputePlan() {
         clamped = 'max';
     }
     return {
+        mode: isSmart ? 'smart' : 'size',
+        pct: pct,
         inputBytes: src.sizeBytes,
         targetBytes: targetBytes,
         durationSec: src.durationSec,
@@ -254,8 +281,11 @@ function updateAutoQualityReadout() {
     if (targetVal) {
         targetVal.textContent = autoQualityFormatBytes(plan.targetBytes);
     }
+    const labelWord = plan.mode === 'smart'
+        ? ('smart ceiling (up to +' + plan.pct + '%)')
+        : 'target';
     let txt = 'Input ' + autoQualityFormatBytes(plan.inputBytes)
-        + ' → target ' + autoQualityFormatBytes(plan.targetBytes)
+        + ' → ' + labelWord + ' ' + autoQualityFormatBytes(plan.targetBytes)
         + ' → ≈' + plan.videoKbps + 'k video + ' + plan.audioKbps + 'k audio';
     if (plan.clamped === 'max') {
         txt += ' · clamped to the 25 Mbps encoder ceiling';
@@ -313,6 +343,10 @@ document.addEventListener('DOMContentLoaded', () => {
         pctEl.value = String(pct);
         const label = document.getElementById('autoQualityPctVal');
         if (label) label.textContent = (pct > 0 ? '+' : '') + pct + '%';
+    }
+    const codecEl = document.getElementById('v_codec');
+    if (codecEl) {
+        codecEl.addEventListener('change', () => updateAutoQualityReadout());
     }
     setQualityMode(getQualityMode(), true);
 });

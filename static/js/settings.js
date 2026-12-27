@@ -79,7 +79,7 @@ function collectSettings() {
         exportSvg: chk('exportSvg', true),
         imgExportSvg: chk('imgExportSvg', true),
         useGpu: chk('useGpu', false),
-        scrambleTune: chk('scrambleTune', true),
+        scrambleTune: chk('scrambleTune', false),
         gridAlign: val('gridAlign', 'off'),
         vidGuardBand: val('vidGuardBand', 'off'),
         imgGuardBand: val('imgGuardBand', 'off'),
@@ -350,7 +350,7 @@ function applySettingsObject(settings) {
         setChecked('exportSvg', settings.exportSvg !== false);
         setChecked('imgExportSvg', settings.imgExportSvg !== false);
         setChecked('useGpu', settings.useGpu === true);
-        setChecked('scrambleTune', settings.scrambleTune !== false);
+        setChecked('scrambleTune', settings.scrambleTune === true);
         setVal('gridAlign', settings.gridAlign || 'off');
         setVal('vidGuardBand', settings.vidGuardBand || 'off');
         setVal('imgGuardBand', settings.imgGuardBand || 'off');

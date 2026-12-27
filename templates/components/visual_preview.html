@@ -49,7 +49,10 @@
             </div>
             <div id="trackLCustomRow" style="display: none; gap: 8px; align-items: center; padding: 4px 12px 8px 12px; font-size: 12px;">
                 <span style="color: #007aff; font-weight: 600;">Custom L:</span>
-                <input type="file" id="trackLCustomFile" accept="audio/*,video/*" class="ios-file-input" style="flex: 1;" onchange="onCustomTrackFileSelected('L', this.files[0])">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1; padding: 4px 8px; font-size: 11px;">
+                    📤 Upload L Track
+                    <input type="file" id="trackLCustomFile" accept="audio/*,video/*" class="ios-upload-input" onchange="onCustomTrackFileSelected('L', this.files[0])">
+                </label>
                 <button type="button" class="ios-btn-small" onclick="openInputVaultPicker('track_l_custom', false)">📂 Vault</button>
                 <span id="trackLCustomName" style="color: #555; font-style: italic;"></span>
             </div>
@@ -80,7 +83,10 @@
             </div>
             <div id="trackRCustomRow" style="display: none; gap: 8px; align-items: center; padding: 4px 12px 8px 12px; font-size: 12px;">
                 <span style="color: #ff3b30; font-weight: 600;">Custom R:</span>
-                <input type="file" id="trackRCustomFile" accept="audio/*,video/*" class="ios-file-input" style="flex: 1;" onchange="onCustomTrackFileSelected('R', this.files[0])">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1; padding: 4px 8px; font-size: 11px;">
+                    📤 Upload R Track
+                    <input type="file" id="trackRCustomFile" accept="audio/*,video/*" class="ios-upload-input" onchange="onCustomTrackFileSelected('R', this.files[0])">
+                </label>
                 <button type="button" class="ios-btn-small" onclick="openInputVaultPicker('track_r_custom', false)">📂 Vault</button>
                 <span id="trackRCustomName" style="color: #555; font-style: italic;"></span>
             </div>

@@ -40,12 +40,25 @@ def main():
     try:
         # Mechanical parity check: flag values must match the UI's vocabulary.
         from core.headless import _build_form, build_parser
-        parsed = build_parser().parse_args(['encrypt', 'x.mp4', '--scramble-tune', '--grid-align', '16'])
+        from core.auto_quality import plan_smart_auto
+        parsed = build_parser().parse_args(['encrypt', 'x.mp4', '--scramble-tune', '--grid-align', '16', '--auto-quality-mode', 'smart'])
         form = _build_form(parsed, False, {})
         assert form['scramble_tune'] == 'on', form
         assert form['grid_align'] == '16', form
+        assert form['auto_quality_mode'] == 'smart', form
         assert form['export_svg'] == 'false' and form['export_timeline'] == 'false', form
-        print("  PASS UI flag vocabulary / export defaults")
+        # Smart Auto plan checks: +60% ceiling on H.264 encrypt, scaled for HEVC/VP9/AV1, 0% on decrypt
+        p_h264 = plan_smart_auto(9 * 1048576, 10.0, codec='libx264', audio_kbps=128, reverse=False)
+        p_h265 = plan_smart_auto(9 * 1048576, 10.0, codec='libx265', audio_kbps=128, reverse=False)
+        p_vp9 = plan_smart_auto(9 * 1048576, 10.0, codec='libvpx-vp9', audio_kbps=128, reverse=False)
+        p_av1 = plan_smart_auto(9 * 1048576, 10.0, codec='libaom-av1', audio_kbps=128, reverse=False)
+        p_dec = plan_smart_auto(9 * 1048576, 10.0, codec='libx264', audio_kbps=128, reverse=True)
+        assert p_h264['mode'] == 'smart' and p_h264['pct'] == 60, p_h264
+        assert p_h265['pct'] == 20 and p_vp9['pct'] == 20, (p_h265, p_vp9)
+        assert p_av1['pct'] == 4, p_av1
+        assert p_dec['pct'] == 0 and p_dec['reverse'] is True, p_dec
+        assert p_h264['video_kbps'] > p_h265['video_kbps'] > p_av1['video_kbps'] > p_dec['video_kbps']
+        print("  PASS UI flag vocabulary / export defaults / smart auto plans")
 
         img = os.path.join(WORK, "src.png")
         board = np.kron([[255, 0], [0, 255]], np.ones((16, 16), dtype=np.uint8) * 3)

@@ -4,7 +4,10 @@
         <div class="ios-group-row">
             <label class="ios-label">Upload Audio Files (Batch Supported)</label>
             <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-                <input type="file" id="audioUpload" multiple class="ios-file-input" accept="audio/*" style="flex: 1;">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1;">
+                    📤 Upload Audio
+                    <input type="file" id="audioUpload" multiple class="ios-upload-input" accept="audio/*">
+                </label>
                 <button type="button" class="ios-btn-small" style="white-space: nowrap;" onclick="openInputVaultPicker('audio', false)">📂 Pick from Vault</button>
             </div>
             <div class="file-list" id="audioList"></div>

@@ -102,6 +102,8 @@ def _add_processing_args(sp, decrypt=False):
     sp.add_argument('--vid-preset')
     sp.add_argument('--bitrate', dest='vid_bitrate')
     sp.add_argument('--vid-bitrate')
+    sp.add_argument('--auto-quality-mode', choices=('smart', 'size'), default=None,
+                    help='smart (CRF + adaptive ceiling) or size (strict pct target)')
     sp.add_argument('--auto-quality-pct', type=int)
     sp.add_argument('--wave', dest='vid_bitrate_envelope', type=_json_arg,
                     help='bitrate wave JSON (inline, @file, or .json path)')
@@ -229,7 +231,7 @@ def build_parser():
 
 PROCESS_FIELDS = (
     'cols', 'rows', 'sid', 'enc_video', 'enc_audio', 'vid_format', 'img_format', 'aud_format',
-    'vid_codec', 'vid_preset', 'vid_bitrate', 'auto_quality_pct',
+    'vid_codec', 'vid_preset', 'vid_bitrate', 'auto_quality_mode', 'auto_quality_pct',
     'vid_bitrate_envelope', 'spatial_compression_mode', 'zone_priority_strength',
     'scramble_tune', 'grid_align', 'guard_band', 'color_invert', 'use_gpu', 'resize_w', 'resize_h', 'no_scale',
     'center_path', 'center_size', 'video_encrypt_mode', 'center_end_action',

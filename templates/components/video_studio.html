@@ -12,7 +12,10 @@
         <div class="ios-group-row">
             <label class="ios-label" id="uploadLabel">Upload Video Files (Batch Supported)<span class="help-tip">❔<span class="tooltip-text">You can select multiple files to encrypt them in sequence. The encryption keys will be printed sequentially.</span></span></label>
             <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-                <input type="file" id="mediaUpload" multiple class="ios-file-input" accept="video/*,image/*" style="flex: 1;">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1;">
+                    📤 Upload Video
+                    <input type="file" id="mediaUpload" multiple class="ios-upload-input" accept="video/*,image/*">
+                </label>
                 <button type="button" class="ios-btn-small" style="white-space: nowrap;" onclick="openInputVaultPicker('video', false)">📂 Pick from Vault</button>
             </div>
             <div class="file-list" id="fileList"></div>
@@ -39,7 +42,10 @@
         <div class="ios-group-row hidden" id="centerVideoSection">
             <label class="ios-label" style="color: #007aff;">Upload Central Video (untouched)</label>
             <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-                <input type="file" id="centerVideoUpload" class="ios-file-input" accept="video/*" style="flex: 1;">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1;">
+                    📤 Upload Central Video
+                    <input type="file" id="centerVideoUpload" class="ios-upload-input" accept="video/*">
+                </label>
                 <button type="button" class="ios-btn-small" style="white-space: nowrap;" onclick="openInputVaultPicker('video', true)">📂 Pick from Vault</button>
             </div>
             <div class="file-list" id="centerFileList"></div>
@@ -305,8 +311,8 @@
                 <div class="auto-quality-card" id="autoQualitySummaryCard">
                     <div class="auto-quality-head" style="margin-bottom: 4px;">
                         <div class="auto-quality-headings">
-                            <div class="auto-quality-title">⚡ Auto Quality (CRF + maxrate)</div>
-                            <div class="auto-quality-sub">Targets input file size (0%) automatically without manual bitrate tuning.</div>
+                            <div class="auto-quality-title">⚡ Auto Quality (CRF + smart ceiling)</div>
+                            <div class="auto-quality-sub">Balances quality and size: CRF-driven with an adaptive ceiling (up to +60% on H.264 encrypt, no headroom on decrypt).</div>
                         </div>
                     </div>
                     <div id="autoModeReadout" class="auto-quality-readout">Select a video to see the auto estimate.</div>
@@ -438,7 +444,7 @@
                         <span style="font-size: 11px; color: #888;">x264/x265 software encoders only</span>
                     </div>
                     <label class="ios-switch-label">
-                        <input type="checkbox" id="scrambleTune" checked>
+                        <input type="checkbox" id="scrambleTune">
                     </label>
                 </div>
                 <!-- Macroblock-Aligned Grid (Experimental, ordinary video) -->

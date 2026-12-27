@@ -4,7 +4,10 @@
         <div class="ios-group-row">
             <label class="ios-label">Upload Encrypted Media (Batch Supported)</label>
             <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-                <input type="file" id="decryptUpload" multiple class="ios-file-input" style="flex: 1;">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1;">
+                    📤 Upload Encrypted Media
+                    <input type="file" id="decryptUpload" multiple class="ios-upload-input">
+                </label>
                 <button type="button" class="ios-btn-small" style="white-space: nowrap;" onclick="openInputVaultPicker('decrypt', false)">📂 Pick from Vault</button>
             </div>
             <div class="file-list" id="decryptFileList"></div>

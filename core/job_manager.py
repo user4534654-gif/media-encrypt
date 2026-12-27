@@ -161,9 +161,10 @@ class JobManager:
             actual = os.path.getsize(out_path)
             target = plan.get('target_bytes') or 0
             delta = ((actual - target) / target * 100.0) if target else 0.0
+            kind = 'ceiling' if plan.get('mode') == 'smart' else 'target'
             LiveDebugger.log(
                 "AUTO_QUALITY",
-                f"Encoded size {actual / 1048576:.1f} MB vs target {target / 1048576:.1f} MB ({delta:+.1f}%)",
+                f"Encoded size {actual / 1048576:.1f} MB vs {kind} {target / 1048576:.1f} MB ({delta:+.1f}%)",
                 level="INFO", module="JOB"
             )
         except Exception as e:
@@ -280,9 +281,12 @@ class JobManager:
                 if _parsed_env:
                     options['vid_bitrate_envelope'] = _parsed_env
 
-                # Auto Quality: the requested output-size delta in percent of
-                # the input file size. Only meaningful while the bitrate is
-                # 'auto' — see resolve_quality_fn.
+                # Auto Quality: 'smart' (CRF + adaptive ceiling) or 'size' (explicit % target).
+                # Set reverse before resolve_quality_fn so decrypt skips encrypt headroom.
+                options['reverse'] = (action == 'unscramble')
+                _aq_mode = str(form_data.get('auto_quality_mode') or '').strip().lower()
+                if _aq_mode in ('smart', 'size'):
+                    options['auto_quality_mode'] = _aq_mode
                 if form_data.get('auto_quality_pct') is not None:
                     try:
                         options['auto_quality_pct'] = int(form_data.get('auto_quality_pct'))

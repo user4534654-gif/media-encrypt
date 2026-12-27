@@ -11,7 +11,10 @@
         <div class="ios-group-row">
             <label class="ios-label">Upload Image Files (Batch Supported)</label>
             <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-                <input type="file" id="imageUpload" multiple class="ios-file-input" accept="image/*" style="flex: 1;">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1;">
+                    📤 Upload Image
+                    <input type="file" id="imageUpload" multiple class="ios-upload-input" accept="image/*">
+                </label>
                 <button type="button" class="ios-btn-small" style="white-space: nowrap;" onclick="openInputVaultPicker('image', false)">📂 Pick from Vault</button>
             </div>
             <div class="file-list" id="imageList"></div>
@@ -36,7 +39,10 @@
         <div class="ios-group-row hidden" id="centerImageSection">
             <label class="ios-label" style="color: #007aff;">Upload Central Image (untouched)</label>
             <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-                <input type="file" id="centerImageUpload" class="ios-file-input" accept="image/*" style="flex: 1;">
+                <label class="ios-btn ios-btn-blue ios-upload-btn" style="flex: 1;">
+                    📤 Upload Central Image
+                    <input type="file" id="centerImageUpload" class="ios-upload-input" accept="image/*">
+                </label>
                 <button type="button" class="ios-btn-small" style="white-space: nowrap;" onclick="openInputVaultPicker('image', true)">📂 Pick from Vault</button>
             </div>
             <div class="file-list" id="centerImageList"></div>

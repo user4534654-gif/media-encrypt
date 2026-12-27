@@ -23,6 +23,25 @@ AUTO_QUALITY_MAX_KBPS = 25000
 # Muxer overhead (moov atom / index) as a share of the total budget.
 CONTAINER_OVERHEAD_RATIO = 0.02
 
+# Smart Auto mode: quality-first (CRF) with an adaptive maxrate ceiling.
+# Encrypting scrambles frames and raises entropy, so H.264 gets a comfortable
+# +60% ceiling (e.g. 9 MB input -> 9-14.4 MB range, not 9-100 MB). Decrypting
+# restores ordinary footage, so no extra headroom is needed (1.0x ceiling).
+SMART_AUTO_ENCRYPT_HEADROOM = 0.60
+SMART_AUTO_DECRYPT_HEADROOM = 0.0
+
+
+def codec_efficiency_multiplier(codec):
+    """Ceiling multiplier relative to H.264 for Smart Auto mode."""
+    c = str(codec or '').lower()
+    if any(x in c for x in ('x265', 'hevc', 'h265')):
+        return 0.75
+    if any(x in c for x in ('vp9', 'libvpx')):
+        return 0.75
+    if any(x in c for x in ('av1', 'libaom', 'svtav1')):
+        return 0.65
+    return 1.0
+
 
 def clamp_pct(pct):
     """Clamp a size delta to the supported slider range (-50..+100)."""
@@ -132,16 +151,55 @@ def plan_size_target(input_bytes, duration_sec, pct, audio_kbps=0, floor_kbps=0)
     }
 
 
+def plan_smart_auto(input_bytes, duration_sec, codec='libx264', audio_kbps=0, floor_kbps=0, reverse=False):
+    """Build a Smart Auto (CRF + adaptive maxrate ceiling) plan.
+
+    Uses a comfortable headroom on encrypt (scaled by codec efficiency) and
+    no headroom on decrypt. The resulting target_bytes acts as a ceiling rather
+    than a strict size goal: simple scenes finish smaller under CRF, while
+    complex scrambled scenes are capped instead of ballooning.
+    """
+    mult = codec_efficiency_multiplier(codec)
+    if reverse:
+        pct = int(round(SMART_AUTO_DECRYPT_HEADROOM * 100.0))
+        eff_mult = 1.0
+    else:
+        ceiling_ratio = max(1.0, (1.0 + SMART_AUTO_ENCRYPT_HEADROOM) * mult)
+        pct = int(round((ceiling_ratio - 1.0) * 100.0))
+        eff_mult = mult
+
+    plan = plan_size_target(
+        input_bytes, duration_sec, pct,
+        audio_kbps=audio_kbps, floor_kbps=floor_kbps
+    )
+    if not plan:
+        return None
+    plan['mode'] = 'smart'
+    plan['reverse'] = bool(reverse)
+    plan['codec_mult'] = eff_mult
+    return plan
+
+
 def format_plan(plan):
     """One-line human summary of a plan (used by the Live Debugger)."""
     if not plan:
         return 'no plan'
-    parts = [
-        f"input {plan['input_bytes'] / 1048576:.1f} MB",
-        f"target {plan['target_bytes'] / 1048576:.1f} MB ({plan['pct']:+d}%)",
-        f"video {plan['video_kbps']}k",
-        f"audio {plan['audio_kbps']}k",
-    ]
+    if plan.get('mode') == 'smart':
+        phase = 'decrypt' if plan.get('reverse') else 'encrypt'
+        parts = [
+            f"smart auto ({phase})",
+            f"input {plan['input_bytes'] / 1048576:.1f} MB",
+            f"ceiling {plan['target_bytes'] / 1048576:.1f} MB ({plan['pct']:+d}%)",
+            f"video {plan['video_kbps']}k",
+            f"audio {plan['audio_kbps']}k",
+        ]
+    else:
+        parts = [
+            f"input {plan['input_bytes'] / 1048576:.1f} MB",
+            f"target {plan['target_bytes'] / 1048576:.1f} MB ({plan['pct']:+d}%)",
+            f"video {plan['video_kbps']}k",
+            f"audio {plan['audio_kbps']}k",
+        ]
     if plan.get('floor_applied'):
         parts.append('raised to the center-source floor')
     if plan.get('clamped'):
