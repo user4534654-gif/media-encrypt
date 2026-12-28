@@ -84,6 +84,7 @@ function collectSettings() {
         vidGuardBand: val('vidGuardBand', 'off'),
         imgGuardBand: val('imgGuardBand', 'off'),
         vidAdvancedToggle: chk('vidAdvancedToggle', false),
+        vidQualityAdvancedToggle: chk('vidQualityAdvancedToggle', false),
         vidColorInvert: val('vidColorInvert', 'off'),
         imgAdvancedToggle: chk('imgAdvancedToggle', false),
         imgColorInvert: val('imgColorInvert', 'off'),
@@ -357,6 +358,7 @@ function applySettingsObject(settings) {
         setChecked('vidAdvancedToggle', settings.vidAdvancedToggle === true);
         setVal('vidColorInvert', settings.vidColorInvert || 'off');
         if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('vid', settings.vidAdvancedToggle === true);
+        if (typeof toggleQualityAdvancedSettings === 'function') toggleQualityAdvancedSettings(settings.vidQualityAdvancedToggle === true);
         setChecked('imgAdvancedToggle', settings.imgAdvancedToggle === true);
         setVal('imgColorInvert', settings.imgColorInvert || 'off');
         if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('img', settings.imgAdvancedToggle === true);
@@ -417,7 +419,7 @@ function initAutoSave() {
         'img_cols', 'img_rows', 'img_sid', 'carrier_freq_slider', 'audio_sr_slider', 'audio_sr_auto', 'audio_codec',
         'audio_bit_slider', 'audio_bit_auto', 'audio_fmt', 'decKey', 'aud_method', 'aud_splits', 'aud_seed', 'aud_vol_factor_slider',
         'v_aud_method', 'v_aud_splits', 'vol_factor_slider', 'trackLSourceSelect', 'trackRSourceSelect', 'trackLEncCheckbox', 'trackREncCheckbox', 'center_size', 'img_center_size',
-        'outer_end_action', 'center_end_action', 'center_aud_action', 'exportSvg', 'imgExportSvg', 'useGpu', 'scrambleTune', 'gridAlign', 'vidGuardBand', 'imgGuardBand', 'vidAdvancedToggle', 'vidColorInvert', 'imgAdvancedToggle', 'imgColorInvert', 'saveKeyFile', 'imgSaveKeyFile', 'audSaveKeyFile',
+        'outer_end_action', 'center_end_action', 'center_aud_action', 'exportSvg', 'imgExportSvg', 'useGpu', 'scrambleTune', 'gridAlign', 'vidGuardBand', 'imgGuardBand', 'vidAdvancedToggle', 'vidQualityAdvancedToggle', 'vidColorInvert', 'imgAdvancedToggle', 'imgColorInvert', 'saveKeyFile', 'imgSaveKeyFile', 'audSaveKeyFile',
         'enableSpatialZones', 'patchRoiInvert', 'patchOpticalMarkers', 'patchMarkerPlacement', 'patchCoordX1', 'patchCoordY1', 'patchCoordX2', 'patchCoordY2',
         'imgEnableSpatialZones', 'imgRoiInvert', 'imgOpticalMarkers', 'imgMarkerPlacement', 'imgCoordX1', 'imgCoordY1', 'imgCoordX2', 'imgCoordY2',
         'v_spatial_mode', 'zone_priority_strength'
@@ -441,6 +443,11 @@ function toggleVidBitrateAuto(isAuto) {
 
 function toggleAdvancedSettings(prefix, on) {
     const sec = document.getElementById(prefix + 'AdvancedSection');
+    if (sec) sec.classList.toggle('hidden', !on);
+}
+
+function toggleQualityAdvancedSettings(on) {
+    const sec = document.getElementById('vidQualityAdvancedSection');
     if (sec) sec.classList.toggle('hidden', !on);
 }
 

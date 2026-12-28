@@ -42,6 +42,13 @@ pip install pyinstaller
 echo "==> Building (BUILD_MODE=$BUILD_MODE)"
 BUILD_MODE="$BUILD_MODE" pyinstaller --clean --noconfirm MediaEncryptStudio.spec
 
+echo "==> Packaging build into zip"
+if [ "$BUILD_MODE" = "onefile" ]; then
+    zip -j -q dist/MediaEncryptStudio-Linux.zip dist/MediaEncryptStudio
+else
+    (cd dist && zip -q -r MediaEncryptStudio-Linux.zip MediaEncryptStudio)
+fi
+
 echo "==> Build finished:"
 ls -lah dist/
 echo

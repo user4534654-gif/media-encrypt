@@ -408,6 +408,17 @@
                         </select>
                     </div>
                 </div>
+                <!-- Advanced Settings (off by default) -->
+                <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px; display: flex; flex-direction: row; align-items: center; justify-content: space-between;">
+                    <div>
+                        <label class="ios-label" style="margin-bottom: 2px;">Advanced Settings<span class="help-tip">❔<span class="tooltip-text">Reveals extra encoder and grid tuning options: Spatial Compression Mode, Hardware / GPU Acceleration, Scramble-Tuned Encode and Macroblock-Aligned Grid.</span></span></label>
+                        <span style="font-size: 11px; color: #888;">Encoder &amp; grid tuning options</span>
+                    </div>
+                    <label class="ios-switch-label">
+                        <input type="checkbox" id="vidQualityAdvancedToggle" onchange="if (typeof toggleQualityAdvancedSettings === 'function') toggleQualityAdvancedSettings(this.checked)">
+                    </label>
+                </div>
+                <div id="vidQualityAdvancedSection" class="hidden">
                 <!-- Spatial Compression Mode -->
                 <div class="ios-group-row" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
                     <label class="ios-label">Spatial Compression Mode<span class="help-tip">❔<span class="tooltip-text">Off: capped ABR — target = ceiling = slider, enforced via maxrate.<br><br>Zone Priority: the background OUTSIDE your encrypt zones is gently softened before encoding, so the encoder's rate control feeds the saved bits into the sharp scrambled zones (measured: cleaner zone restore at the same file size). Works on any codec/GPU. Price: background gets slightly softer — tune with Strength.</span></span></label>
@@ -457,6 +468,7 @@
                         <option value="32">32×32 (HEVC / AV1 Superblock)</option>
                     </select>
                 </div>
+                </div><!-- /vidQualityAdvancedSection -->
 
                 <input type="hidden" id="vid_bitrate_envelope" value="">
                 <!-- Dynamic Bitrate Wave Editor Modal (kept outside the panes: a
@@ -497,6 +509,25 @@
                             <button type="button" class="ios-btn-small" onclick="clearBitrateWave()">🧹 Clear</button>
                             <button type="button" class="ios-btn-small" onclick="closeBitrateWave()" style="background: #007aff; color: #fff; border-color: #007aff; font-weight: 700;">✅ Apply Wave</button>
                         </div>
+                    </div>
+                </div>
+
+                <!-- Resolution & Aspect Ratio (moved here from Video Grid & Resize Settings) -->
+                <div class="ios-group-header" style="margin-top: 10px; text-transform: uppercase; font-size: 11px; margin-left: 14px;">Resolution &amp; Aspect Ratio</div>
+                <div class="ios-group-row-grid" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
+                    <div>
+                        <div class="flex-row">
+                            <label class="ios-label">Target Width (px)<span class="help-tip">❔<span class="tooltip-text">The desired width of the output video.</span></span></label>
+                            <label class="ios-switch-label" style="font-size: 11px;"><input type="checkbox" id="aspectLock" checked> Lock<span class="help-tip">❔<span class="tooltip-text">Automatically adjusts target height to match the original aspect ratio when changing the width.</span></span></label>
+                        </div>
+                        <input type="number" id="resW" placeholder="Orig Width" class="ios-input">
+                    </div>
+                    <div>
+                        <div class="flex-row">
+                            <label class="ios-label">Target Height (px)<span class="help-tip">❔<span class="tooltip-text">The desired height of the output video.</span></span></label>
+                            <label class="ios-switch-label" style="font-size: 11px;"><input type="checkbox" id="noScale"> Pad Black<span class="help-tip">❔<span class="tooltip-text">Pads the video with black borders instead of stretching/scaling it to fit the target resolution.</span></span></label>
+                        </div>
+                        <input type="number" id="resH" placeholder="Orig Height" class="ios-input">
                     </div>
                 </div>
             </div>
@@ -663,24 +694,6 @@
                             <option value="full">Full Frame (Invert all colors)</option>
                             <option value="blocks">Random Blocks (50/50 by seed)</option>
                         </select>
-                    </div>
-                </div>
-                
-                <div class="ios-group-header" style="margin-top: 10px; text-transform: uppercase; font-size: 11px; margin-left: 14px;">Resolution & Aspect Ratio</div>
-                <div class="ios-group-row-grid" style="border-top: 1px solid #e0e0e0; padding-top: 12px;">
-                    <div>
-                        <div class="flex-row">
-                            <label class="ios-label">Target Width (px)<span class="help-tip">❔<span class="tooltip-text">The desired width of the output video.</span></span></label>
-                            <label class="ios-switch-label" style="font-size: 11px;"><input type="checkbox" id="aspectLock" checked> Lock<span class="help-tip">❔<span class="tooltip-text">Automatically adjusts target height to match the original aspect ratio when changing the width.</span></span></label>
-                        </div>
-                        <input type="number" id="resW" placeholder="Orig Width" class="ios-input">
-                    </div>
-                    <div>
-                        <div class="flex-row">
-                            <label class="ios-label">Target Height (px)<span class="help-tip">❔<span class="tooltip-text">The desired height of the output video.</span></span></label>
-                            <label class="ios-switch-label" style="font-size: 11px;"><input type="checkbox" id="noScale"> Pad Black<span class="help-tip">❔<span class="tooltip-text">Pads the video with black borders instead of stretching/scaling it to fit the target resolution.</span></span></label>
-                        </div>
-                        <input type="number" id="resH" placeholder="Orig Height" class="ios-input">
                     </div>
                 </div>
             </div>
