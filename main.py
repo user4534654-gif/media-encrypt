@@ -18,7 +18,11 @@ import urllib.parse
 import requests
 from PIL import Image
 from flask import Flask, request, jsonify, render_template, send_from_directory, Response, send_file
-from core.crypto import clean_key, hash_str, normalize_color_invert
+from core.crypto import (
+    clean_key, hash_str, normalize_color_invert,
+    parse_temporal_split, parse_temporal_interval,
+    format_temporal_split_tag, parse_temporal_split_tag,
+)
 from core.grid_utils import format_center_key, parse_grid_align, parse_guard_band
 from core.pipeline import process_media
 from core.metadata_prober import probe_media_file, is_image_filename, writable_image_ext
@@ -36,21 +40,7 @@ mimetypes.add_type('video/mp4', '.mp4')
 mimetypes.add_type('video/ogg', '.ogv')
 mimetypes.add_type('audio/webm', '.weba')
 
-def sanitize_audio_sr(aud_sr, aud_codec):
-    try:
-        sr_int = int(aud_sr)
-    except (ValueError, TypeError):
-        sr_int = 48000
-
-    if aud_codec == 'aac':
-        valid_srs = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000]
-        closest = min(valid_srs, key=lambda x: abs(x - sr_int))
-        return str(closest)
-    elif aud_codec in ['libopus', 'opus']:
-        valid_srs = [8000, 12000, 16000, 24000, 48000]
-        closest = min(valid_srs, key=lambda x: abs(x - sr_int))
-        return str(closest)
-    return str(sr_int)
+from core.metadata_prober import sanitize_audio_sr
 
 if getattr(sys, 'frozen', False):
     # Running inside PyInstaller EXE bundle
@@ -325,10 +315,19 @@ def resolve_auto_quality(file_path, options):
             else:
                 options['aud_codec'] = 'aac'
 
-    if options.get('aud_bitrate') == 'auto':
-        options['aud_bitrate'] = info.get('audio_bitrate') or '320k'
-    from core.metadata_prober import sanitize_audio_bitrate
-    options['aud_bitrate'] = sanitize_audio_bitrate(options.get('aud_bitrate', '320k'), options.get('aud_codec', 'aac')) or '320k'
+    from core.metadata_prober import best_audio_bitrate, sanitize_audio_bitrate, audio_codec_limits
+    channels = info.get('audio_channels')
+    if channels:
+        options['aud_channels'] = channels
+    codec = options.get('aud_codec', 'aac')
+    if audio_codec_limits(codec, channels)['lossless']:
+        # Lossless codecs ignore -b:a; keep 'auto' so downstream helpers do not
+        # mistake a placeholder bitrate for a real rate.
+        options['aud_bitrate'] = 'auto'
+    elif options.get('aud_bitrate') == 'auto':
+        options['aud_bitrate'] = best_audio_bitrate(codec, channels) or '320k'
+    else:
+        options['aud_bitrate'] = sanitize_audio_bitrate(options.get('aud_bitrate'), codec, channels) or '320k'
 
     # 4. Video Bitrate Auto Resolution
     # Three sources, in priority order:
@@ -758,9 +757,11 @@ def process_api():
             'grid_align': request.form.get('grid_align', 'off'),
             'guard_band': parse_guard_band(request.form.get('guard_band', 'off')),
             'color_invert': normalize_color_invert(request.form.get('color_invert', 'off')),
+            'temporal_split': parse_temporal_split(request.form.get('temporal_split', 'off')),
+            'temporal_interval': parse_temporal_interval(request.form.get('temporal_interval', 1.0)),
             'aud_sr': sanitize_audio_sr(raw_aud_sr, raw_aud_codec),
             'aud_codec': raw_aud_codec,
-            'aud_bitrate': request.form.get('aud_bitrate', '192k'),
+            'aud_bitrate': request.form.get('aud_bitrate', 'auto'),
             'carrier_freq': int(request.form.get('carrier_freq', 8000)) if request.form.get('carrier_freq') and request.form.get('carrier_freq').isdigit() else 8000,
             'no_scale': request.form.get('no_scale') == 'true',
             'aud_method': request.form.get('aud_method', 'inversion'),
@@ -905,6 +906,8 @@ def process_api():
                     key += "|ci_all"
                 elif options.get('color_invert') == 'blocks':
                     key += "|ci_blk"
+                if parse_temporal_split(options.get('temporal_split')) >= 2:
+                    key += format_temporal_split_tag(options.get('temporal_split'), options.get('temporal_interval', 1.0))
                         
                 # Append video encryption mode tag
                 if options['video_encrypt_mode'] == 'center':
@@ -965,6 +968,8 @@ def process_api():
                     key += "|ci_all"
                 elif options.get('color_invert') == 'blocks':
                     key += "|ci_blk"
+                if parse_temporal_split(options.get('temporal_split')) >= 2:
+                    key += format_temporal_split_tag(options.get('temporal_split'), options.get('temporal_interval', 1.0))
                         
                 # Append video encryption mode tag
                 if options['video_encrypt_mode'] == 'center':
@@ -1007,6 +1012,8 @@ def process_api():
                 'grid_align': 'off',
                 'guard_band': 0,
                 'color_invert': 'off',
+                'temporal_split': 0,
+                'temporal_interval': 1.0,
             })
             
             if raw_key.startswith("|a"):
@@ -1041,6 +1048,10 @@ def process_api():
                         options['color_invert'] = 'full'
                     elif part == 'ci_blk':
                         options['color_invert'] = 'blocks'
+                    elif part.startswith('ts') and len(part) > 2 and part[2].isdigit():
+                        _ts_n, _ts_iv = parse_temporal_split_tag(part)
+                        options['temporal_split'] = _ts_n
+                        options['temporal_interval'] = _ts_iv
                     elif part == 'at_l':
                         options['aud_track'] = 'left'
                     elif part == 'at_r':
@@ -1112,6 +1123,10 @@ def process_api():
                         options['color_invert'] = 'full'
                     elif part == 'ci_blk':
                         options['color_invert'] = 'blocks'
+                    elif part.startswith('ts') and len(part) > 2 and part[2].isdigit():
+                        _ts_n, _ts_iv = parse_temporal_split_tag(part)
+                        options['temporal_split'] = _ts_n
+                        options['temporal_interval'] = _ts_iv
 
             out_path = os.path.join(DECRYPTED_FOLDER, f"restored_{base_name}{out_ext}")
             LiveDebugger.log("Start Process", f"Decrypting '{filename}' -> '{out_path}' | Key: '{raw_key}'", level="INFO", module="HTTP", extra="Modules: Flask, core.pipeline")

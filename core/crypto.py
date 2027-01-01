@@ -969,3 +969,436 @@ def detect_optical_markers(img, placement='outside'):
     rois = detect_all_optical_markers(img, placement=placement)
     return rois[0] if rois else None
 
+
+# ── Temporal Frame Split Helpers ────────────────────────────────────────────
+
+def parse_temporal_split(value):
+    """Normalize temporal split part count: 0 (off) or even integer >= 2."""
+    if value is None or value is False:
+        return 0
+    s = str(value).strip().lower()
+    if s in ('', 'off', '0', 'none', 'false'):
+        return 0
+    try:
+        n = int(float(s))
+    except (ValueError, TypeError):
+        return 0
+    if n < 2:
+        return 0
+    if n % 2 != 0:
+        raise ValueError(f"temporal_split must be an even integer >= 2 (got {n})")
+    return n
+
+
+def parse_temporal_interval(value, default=1.0):
+    """Normalize temporal split switch interval in seconds (>= 0.1)."""
+    if value is None or str(value).strip() == '':
+        return float(default)
+    try:
+        iv = float(value)
+    except (ValueError, TypeError):
+        return float(default)
+    if iv <= 0:
+        return float(default)
+    return max(0.1, round(iv, 3))
+
+
+def format_temporal_split_tag(n, interval):
+    """Format canonical key tag '|ts<N>_<interval>' (e.g. '|ts2_1' or '|ts4_1.5')."""
+    n = parse_temporal_split(n)
+    if n < 2:
+        return ""
+    iv = parse_temporal_interval(interval)
+    iv_str = str(int(iv)) if iv == int(iv) else f"{iv:g}"
+    return f"|ts{n}_{iv_str}"
+
+
+def parse_temporal_split_tag(tag_body):
+    """Parse 'ts<N>_<interval>' (without leading '|') -> (n, interval)."""
+    s = str(tag_body).strip()
+    if s.startswith('ts'):
+        s = s[2:]
+    if '_' in s:
+        n_s, iv_s = s.split('_', 1)
+    else:
+        n_s, iv_s = s, '1.0'
+    n = parse_temporal_split(n_s)
+    iv = parse_temporal_interval(iv_s, default=1.0)
+    return n, iv
+
+
+def temporal_split_grid(n):
+    """Return balanced (cols, rows) split layout for even part count `n`.
+
+    Examples: 2 -> (2, 1), 4 -> (2, 2) ['+' cross], 6 -> (3, 2), 8 -> (4, 2).
+    """
+    n = parse_temporal_split(n)
+    if n < 2:
+        return (1, 1)
+    best = (n, 1)
+    best_diff = n - 1
+    sr = 1
+    while sr * sr <= n:
+        if n % sr == 0:
+            sc = n // sr
+            if sc - sr < best_diff:
+                best = (sc, sr)
+                best_diff = sc - sr
+        sr += 1
+    return best
+
+
+def _temporal_slice_boxes(w, h, n):
+    """Exact integer (x1, y1, x2, y2) boxes covering w x h with no gaps."""
+    sc, sr = temporal_split_grid(n)
+    boxes = []
+    for ry in range(sr):
+        y1 = (ry * h) // sr
+        y2 = ((ry + 1) * h) // sr
+        for cx in range(sc):
+            x1 = (cx * w) // sc
+            x2 = ((cx + 1) * w) // sc
+            boxes.append((x1, y1, x2, y2))
+    return boxes
+
+
+def split_frame_into_parts(frame, n, out_w, out_h):
+    """Split BGR frame into `n` parts, each resized up to (out_w, out_h)."""
+    h, w = frame.shape[:2]
+    boxes = _temporal_slice_boxes(w, h, n)
+    parts = []
+    for (x1, y1, x2, y2) in boxes:
+        crop = frame[y1:y2, x1:x2]
+        if crop.shape[1] != out_w or crop.shape[0] != out_h:
+            interp = cv2.INTER_CUBIC if (out_w >= crop.shape[1] and out_h >= crop.shape[0]) else cv2.INTER_AREA
+            crop = cv2.resize(crop, (out_w, out_h), interpolation=interp)
+        else:
+            crop = crop.copy()
+        parts.append(crop)
+    return parts
+
+
+def merge_parts_into_frame(parts, n, out_w, out_h):
+    """Merge `n` stretched parts back into a single (out_h, out_w, 3) frame."""
+    boxes = _temporal_slice_boxes(out_w, out_h, n)
+    canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+    for idx, (x1, y1, x2, y2) in enumerate(boxes):
+        if idx >= len(parts) or parts[idx] is None:
+            continue
+        p = parts[idx]
+        tw, th = x2 - x1, y2 - y1
+        if tw <= 0 or th <= 0:
+            continue
+        if p.shape[1] != tw or p.shape[0] != th:
+            interp = cv2.INTER_AREA if (tw <= p.shape[1] or th <= p.shape[0]) else cv2.INTER_CUBIC
+            p = cv2.resize(p, (tw, th), interpolation=interp)
+        canvas[y1:y2, x1:x2] = p
+    return canvas
+
+
+def temporal_marker_layout(w, h, n):
+    """Return marker geometry dict for binary B&W blinking corner marker."""
+    import math
+    n = max(2, int(n))
+    n_bits = max(1, int(math.ceil(math.log2(n))))
+    cell = max(12, min(w, h) // 40)
+    border = max(3, cell // 5)
+    margin = max(6, cell // 3)
+    total_w = n_bits * cell + 2 * border
+    total_h = cell + 2 * border
+    x1 = max(0, w - margin - total_w)
+    y1 = max(0, h - margin - total_h)
+    return {
+        'n_bits': n_bits,
+        'cell': cell,
+        'border': border,
+        'x1': x1,
+        'y1': y1,
+        'x2': min(w, x1 + total_w),
+        'y2': min(h, y1 + total_h),
+    }
+
+
+def stamp_temporal_marker(frame, part_idx, n):
+    """Stamp a compact high-contrast B&W binary marker in the bottom-right corner.
+
+    Bit 0 is the leftmost square (MSB-first so 00, 01, 10, 11 read left-to-right).
+    White (245) = 1, Black (10) = 0, framed by a mid-gray guard border (128).
+    """
+    h, w = frame.shape[:2]
+    lay = temporal_marker_layout(w, h, n)
+    out = frame.copy()
+    x1, y1, x2, y2 = lay['x1'], lay['y1'], lay['x2'], lay['y2']
+    out[y1:y2, x1:x2] = (128, 128, 128)
+    n_bits = lay['n_bits']
+    cell = lay['cell']
+    border = lay['border']
+    val = int(part_idx) & ((1 << n_bits) - 1)
+    for b in range(n_bits):
+        bit = (val >> (n_bits - 1 - b)) & 1
+        bx1 = x1 + border + b * cell
+        by1 = y1 + border
+        bx2 = min(w, bx1 + cell)
+        by2 = min(h, by1 + cell)
+        color = (245, 245, 245) if bit else (10, 10, 10)
+        out[by1:by2, bx1:bx2] = color
+    return out
+
+
+def detect_temporal_marker(frame, n):
+    """Decode `part_idx` (0 .. n-1) from the corner B&W binary marker."""
+    h, w = frame.shape[:2]
+    lay = temporal_marker_layout(w, h, n)
+    n_bits = lay['n_bits']
+    cell = lay['cell']
+    border = lay['border']
+    x1, y1 = lay['x1'], lay['y1']
+    # Sample inner 50% of each cell to avoid codec edge ringing.
+    pad = max(1, cell // 4)
+    val = 0
+    for b in range(n_bits):
+        bx1 = x1 + border + b * cell + pad
+        by1 = y1 + border + pad
+        bx2 = min(w, x1 + border + (b + 1) * cell - pad)
+        by2 = min(h, y1 + border + cell - pad)
+        if bx2 <= bx1 or by2 <= by1:
+            bx1 = x1 + border + b * cell
+            by1 = y1 + border
+            bx2 = min(w, bx1 + cell)
+            by2 = min(h, by1 + cell)
+        patch = frame[by1:by2, bx1:bx2]
+        if patch.size == 0:
+            bit = 0
+        else:
+            # Luminance (ITU-R BT.601) from BGR.
+            lum = float(0.114 * patch[:, :, 0].mean() + 0.587 * patch[:, :, 1].mean() + 0.299 * patch[:, :, 2].mean())
+            bit = 1 if lum >= 128.0 else 0
+        val = (val << 1) | bit
+    return min(max(0, val), max(0, int(n) - 1))
+
+
+def has_temporal_marker(frame, n):
+    """Return True if the corner B&W binary temporal marker appears present."""
+    if frame is None:
+        return False
+    h, w = frame.shape[:2]
+    lay = temporal_marker_layout(w, h, n)
+    n_bits = lay['n_bits']
+    cell = lay['cell']
+    border = lay['border']
+    x1, y1, x2, y2 = lay['x1'], lay['y1'], lay['x2'], lay['y2']
+    if x2 <= x1 + 2 * border or y2 <= y1 + 2 * border:
+        return False
+    # Guard border: check top/bottom thin strips are neutral mid-gray (~128).
+    top_b = frame[y1:min(y2, y1 + max(1, border - 1)), x1:x2]
+    bot_b = frame[max(y1, y2 - max(1, border - 1)):y2, x1:x2]
+    border_pixels = np.concatenate([top_b.reshape(-1, 3), bot_b.reshape(-1, 3)], axis=0).astype(np.float32)
+    if border_pixels.size == 0:
+        return False
+    b_mean = border_pixels.mean(axis=0)
+    if not (90.0 <= b_mean.mean() <= 166.0):
+        return False
+    if float(b_mean.max() - b_mean.min()) > 30.0:
+        return False
+    # Every bit cell inner core must be strongly black (< 85) or strongly white (> 170)
+    # and low saturation (neutral B&W).
+    pad = max(1, cell // 4)
+    for b in range(n_bits):
+        bx1 = x1 + border + b * cell + pad
+        by1 = y1 + border + pad
+        bx2 = min(w, x1 + border + (b + 1) * cell - pad)
+        by2 = min(h, y1 + border + cell - pad)
+        if bx2 <= bx1 or by2 <= by1:
+            return False
+        patch = frame[by1:by2, bx1:bx2].astype(np.float32)
+        p_mean = patch.mean(axis=(0, 1))
+        if float(p_mean.max() - p_mean.min()) > 35.0:
+            return False
+        lum = float(0.114 * p_mean[0] + 0.587 * p_mean[1] + 0.299 * p_mean[2])
+        if 85.0 <= lum <= 170.0:
+            return False
+    return True
+
+
+def inpaint_temporal_marker(frame, n):
+    """Erase the corner B&W binary temporal marker using inpainting."""
+    if frame is None:
+        return frame
+    h, w = frame.shape[:2]
+    lay = temporal_marker_layout(w, h, n)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[max(0, lay['y1'] - 1):min(h, lay['y2'] + 1), max(0, lay['x1'] - 1):min(w, lay['x2'] + 1)] = 255
+    return cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
+
+
+def zone_temporal_marker_layout(w, h, rx1, ry1, rx2, ry2, n, placement='outside', marker_size=18):
+    """Compute binary B&W part-index strip anchored next to the top-left optical marker."""
+    import math
+    n = max(2, int(n))
+    n_bits = max(1, int(math.ceil(math.log2(n))))
+    coords = _calculate_marker_boxes(w, h, rx1, ry1, rx2, ry2, placement, marker_size)
+    tl_x1, tl_y1, tl_x2, tl_y2 = coords[0]
+    cell = max(8, min(14, (tl_y2 - tl_y1) - 4))
+    border = 2
+    total_w = n_bits * cell + 2 * border
+    total_h = cell + 2 * border
+    # Place immediately to the right of the top-left marker; clamp inside frame.
+    x1 = min(max(0, tl_x2 + 2), max(0, w - total_w))
+    y1 = min(max(0, tl_y1), max(0, h - total_h))
+    return {
+        'n_bits': n_bits,
+        'cell': cell,
+        'border': border,
+        'x1': x1,
+        'y1': y1,
+        'x2': min(w, x1 + total_w),
+        'y2': min(h, y1 + total_h),
+    }
+
+
+def stamp_zone_temporal_marker(frame, rx1, ry1, rx2, ry2, part_idx, n, placement='outside', marker_size=18):
+    """Stamp compact B&W binary part index next to a zone's top-left optical marker."""
+    h, w = frame.shape[:2]
+    lay = zone_temporal_marker_layout(w, h, rx1, ry1, rx2, ry2, n, placement=placement, marker_size=marker_size)
+    out = frame.copy()
+    x1, y1, x2, y2 = lay['x1'], lay['y1'], lay['x2'], lay['y2']
+    out[y1:y2, x1:x2] = (128, 128, 128)
+    n_bits = lay['n_bits']
+    cell = lay['cell']
+    border = lay['border']
+    val = int(part_idx) & ((1 << n_bits) - 1)
+    for b in range(n_bits):
+        bit = (val >> (n_bits - 1 - b)) & 1
+        bx1 = x1 + border + b * cell
+        by1 = y1 + border
+        bx2 = min(w, bx1 + cell)
+        by2 = min(h, by1 + cell)
+        out[by1:by2, bx1:bx2] = (245, 245, 245) if bit else (10, 10, 10)
+    return out
+
+
+def detect_zone_temporal_marker(frame, rx1, ry1, rx2, ry2, n, placement='outside', marker_size=18):
+    """Decode `part_idx` (0 .. n-1) from a zone's blinking B&W binary strip."""
+    h, w = frame.shape[:2]
+    lay = zone_temporal_marker_layout(w, h, rx1, ry1, rx2, ry2, n, placement=placement, marker_size=marker_size)
+    n_bits = lay['n_bits']
+    cell = lay['cell']
+    border = lay['border']
+    x1, y1 = lay['x1'], lay['y1']
+    pad = max(1, cell // 4)
+    val = 0
+    for b in range(n_bits):
+        bx1 = x1 + border + b * cell + pad
+        by1 = y1 + border + pad
+        bx2 = min(w, x1 + border + (b + 1) * cell - pad)
+        by2 = min(h, y1 + border + cell - pad)
+        if bx2 <= bx1 or by2 <= by1:
+            bx1 = x1 + border + b * cell
+            by1 = y1 + border
+            bx2 = min(w, bx1 + cell)
+            by2 = min(h, by1 + cell)
+        patch = frame[by1:by2, bx1:bx2]
+        if patch.size == 0:
+            bit = 0
+        else:
+            lum = float(0.114 * patch[:, :, 0].mean() + 0.587 * patch[:, :, 1].mean() + 0.299 * patch[:, :, 2].mean())
+            bit = 1 if lum >= 128.0 else 0
+        val = (val << 1) | bit
+    return min(max(0, val), max(0, int(n) - 1))
+
+
+def inpaint_zone_temporal_marker(frame, rx1, ry1, rx2, ry2, n, placement='outside', marker_size=18):
+    """Inpaint the small B&W temporal part-index strip next to the zone's top-left marker."""
+    if frame is None:
+        return frame
+    h, w = frame.shape[:2]
+    lay = zone_temporal_marker_layout(w, h, rx1, ry1, rx2, ry2, n, placement=placement, marker_size=marker_size)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[max(0, lay['y1'] - 1):min(h, lay['y2'] + 1), max(0, lay['x1'] - 1):min(w, lay['x2'] + 1)] = 255
+    return cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
+
+
+def stamp_center_temporal_border(frame, cx1, cy1, cx2, cy2, part_idx, n):
+    """Draw a blinking B&W border frame strictly INSIDE the center video rect.
+
+    Outer background pixels outside [cx1:cx2, cy1:cy2] are never modified.
+    For N == 2: the entire inner border blinks Black (part 0) vs White (part 1).
+    For N > 2: the top inner edge is split into ceil(log2(N)) B&W binary segments
+    (MSB-first left-to-right; White = 1, Black = 0), remaining edges stay mid-gray.
+    """
+    import math
+    h, w = frame.shape[:2]
+    n = max(2, int(n))
+    cx1, cy1 = max(0, int(cx1)), max(0, int(cy1))
+    cx2, cy2 = min(w, int(cx2)), min(h, int(cy2))
+    cw, ch = cx2 - cx1, cy2 - cy1
+    if cw < 4 or ch < 4:
+        return frame
+    thickness = max(2, min(cw, ch) // 30)
+    thickness = min(thickness, cw // 3, ch // 3)
+    ix1 = cx1 + thickness
+    iy1 = cy1 + thickness
+    ix2 = cx2 - thickness
+    iy2 = cy2 - thickness
+    out = frame.copy()
+    if n == 2:
+        color = (245, 245, 245) if (int(part_idx) & 1) else (10, 10, 10)
+        out[cy1:iy1, cx1:cx2] = color
+        out[iy2:cy2, cx1:cx2] = color
+        out[cy1:cy2, cx1:ix1] = color
+        out[cy1:cy2, ix2:cx2] = color
+    else:
+        gray = (128, 128, 128)
+        out[iy2:cy2, cx1:cx2] = gray
+        out[cy1:cy2, cx1:ix1] = gray
+        out[cy1:cy2, ix2:cx2] = gray
+        n_bits = max(1, int(math.ceil(math.log2(n))))
+        val = int(part_idx) & ((1 << n_bits) - 1)
+        span = max(1, cx2 - cx1)
+        for b in range(n_bits):
+            bit = (val >> (n_bits - 1 - b)) & 1
+            bx1 = cx1 + (b * span) // n_bits
+            bx2 = cx1 + ((b + 1) * span) // n_bits
+            color = (245, 245, 245) if bit else (10, 10, 10)
+            out[cy1:iy1, bx1:bx2] = color
+    return out
+
+
+def detect_center_temporal_border(frame, cx1, cy1, cx2, cy2, n):
+    """Decode `part_idx` (0 .. n-1) from the inner blinking B&W border of Center Video."""
+    import math
+    h, w = frame.shape[:2]
+    n = max(2, int(n))
+    cx1, cy1 = max(0, int(cx1)), max(0, int(cy1))
+    cx2, cy2 = min(w, int(cx2)), min(h, int(cy2))
+    cw, ch = cx2 - cx1, cy2 - cy1
+    if cw < 4 or ch < 4:
+        return 0
+    thickness = max(2, min(cw, ch) // 30)
+    thickness = min(thickness, cw // 3, ch // 3)
+    iy1 = min(cy2, cy1 + thickness)
+    top_strip = frame[cy1:max(cy1 + 1, iy1), cx1:cx2]
+    if n == 2:
+        if top_strip.size == 0:
+            return 0
+        lum = float(0.114 * top_strip[:, :, 0].mean() + 0.587 * top_strip[:, :, 1].mean() + 0.299 * top_strip[:, :, 2].mean())
+        return 1 if lum >= 128.0 else 0
+    n_bits = max(1, int(math.ceil(math.log2(n))))
+    span = max(1, cx2 - cx1)
+    val = 0
+    for b in range(n_bits):
+        bx1 = cx1 + (b * span) // n_bits
+        bx2 = cx1 + ((b + 1) * span) // n_bits
+        # Sample inner 50% of each top-edge segment to avoid edge bleeding.
+        pad = max(1, (bx2 - bx1) // 4)
+        sx1 = min(bx2 - 1, bx1 + pad) if (bx2 - bx1) > 2 else bx1
+        sx2 = max(sx1 + 1, bx2 - pad) if (bx2 - bx1) > 2 else bx2
+        seg = frame[cy1:max(cy1 + 1, iy1), sx1:sx2]
+        if seg.size == 0:
+            bit = 0
+        else:
+            lum = float(0.114 * seg[:, :, 0].mean() + 0.587 * seg[:, :, 1].mean() + 0.299 * seg[:, :, 2].mean())
+            bit = 1 if lum >= 128.0 else 0
+        val = (val << 1) | bit
+    return min(max(0, val), n - 1)
+

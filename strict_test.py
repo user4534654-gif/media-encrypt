@@ -607,6 +607,125 @@ def t10_full_zone_and_upload_ui(tmp):
             "border_min_diff": round(min(strips), 1), "dec_maxdiff": dec_diff}
 
 
+# --------------------------------------------------------------------------
+# T11: audio codec quality — best bitrate per codec + container compatibility
+# --------------------------------------------------------------------------
+def t11_audio_codec_quality(tmp):
+    from core.metadata_prober import (
+        best_audio_bitrate, sanitize_audio_bitrate, sanitize_audio_sr,
+        resolve_audio_output_codec, probe_media_file,
+    )
+    from core.pipeline import process_media
+    from main import resolve_auto_quality
+
+    # Pure quality table: UI and backend must agree on every codec's ceiling.
+    assert best_audio_bitrate('aac') == '320k'
+    assert best_audio_bitrate('libmp3lame') == '320k'
+    assert best_audio_bitrate('libopus', channels=2) == '512k'
+    assert best_audio_bitrate('libopus', channels=1) == '256k'
+    assert best_audio_bitrate('flac') is None
+    assert best_audio_bitrate('pcm_s16le') is None
+    assert sanitize_audio_bitrate('auto', 'libopus', channels=1) == '256k'
+    assert sanitize_audio_bitrate('512k', 'libopus', channels=1) == '256k'
+    assert sanitize_audio_bitrate('512k', 'libopus', channels=2) == '512k'
+    assert sanitize_audio_bitrate('auto', 'aac') == '320k'
+    assert sanitize_audio_bitrate('192k', 'aac') == '192k'
+    assert sanitize_audio_bitrate('512k', 'libmp3lame') == '320k'
+    assert sanitize_audio_bitrate('auto', 'flac') is None
+    assert sanitize_audio_sr('44100', 'libopus') == '48000'
+    assert sanitize_audio_sr('44100', 'aac') == '44100'
+    assert resolve_audio_output_codec('.ogg', 'aac') == ('libopus', '512k')
+    assert resolve_audio_output_codec('.m4a', 'flac') == ('aac', '320k')
+    assert resolve_audio_output_codec('.wav', 'aac') == ('pcm_s16le', None)
+    assert resolve_audio_output_codec('.mp3', 'pcm_s16le') == ('libmp3lame', '320k')
+    assert resolve_audio_output_codec('.ogg', 'libopus', '192k', channels=1) == ('libopus', '192k')
+
+    # Auto resolution uses the probed channel count (stereo Opus 512k, mono 256k).
+    sr = 44100
+    t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False)
+    stereo = np.vstack((0.3 * np.sin(2 * np.pi * 440 * t),) * 2).T
+    p_st = os.path.join(tmp, "q_stereo.wav")
+    p_mo = os.path.join(tmp, "q_mono.wav")
+    sf.write(p_st, stereo, sr, subtype="PCM_16")
+    sf.write(p_mo, stereo[:, 0], sr, subtype="PCM_16")
+
+    q = resolve_auto_quality(p_st, {'aud_codec': 'libopus', 'aud_bitrate': 'auto', 'aud_sr': 'auto'})
+    assert q['aud_bitrate'] == '512k' and q['aud_sr'] == '48000', q
+    q = resolve_auto_quality(p_mo, {'aud_codec': 'libopus', 'aud_bitrate': 'auto', 'aud_sr': 'auto'})
+    assert q['aud_bitrate'] == '256k' and q['aud_sr'] == '48000', q
+    q = resolve_auto_quality(p_st, {'aud_codec': 'flac', 'aud_bitrate': 'auto', 'aud_sr': 'auto'})
+    assert q['aud_bitrate'] == 'auto', q
+
+    # Real FFmpeg encodes: every codec must produce a non-empty, probeable file
+    # at its best quality, with no silent downgrade to 256k for stereo Opus.
+    encoded = {}
+    for codec, ext, expect_br in (
+        ('aac', '.m4a', 320), ('libmp3lame', '.mp3', 320),
+        ('libopus', '.ogg', 512), ('flac', '.flac', None),
+        ('pcm_s16le', '.wav', None),
+    ):
+        out = os.path.join(tmp, f"t11_{codec}{ext}")
+        process_media(p_st, out, {
+            'process_audio': True, 'reverse': False,
+            'aud_codec': codec, 'aud_bitrate': 'auto', 'aud_sr': '44100',
+            'aud_method': 'inversion', 'carrier_freq': 8000, 'vol_factor': 1.0,
+        }, {}, 't11_' + codec)
+        assert os.path.getsize(out) > 0, f"{codec}: empty output"
+        info = probe_media_file(out)
+        assert info.get('audio_codec'), f"{codec}: probed codec missing"
+        if expect_br:
+            # VBR codecs (AAC/Opus) may report below the requested maximum for
+            # a simple synthetic signal; they must never exceed the codec ceiling.
+            got = int(str(info.get('audio_bitrate') or '0k').rstrip('k'))
+            assert 0 < got <= expect_br + 16, f"{codec}: exceeded codec max ({got}k > {expect_br}k)"
+        encoded[codec] = f"{info.get('audio_codec')}@{info.get('audio_bitrate') or 'lossless'}"
+
+    # Incompatible codec+container pairs fall back to a muxable codec instead
+    # of silently writing a 0-byte file (the old pipeline.py bug).
+    fallbacks = {}
+    for codec, ext, expected in (
+        ('aac', '.ogg', 'opus'), ('flac', '.m4a', 'aac'),
+        ('pcm_s16le', '.mp3', 'mp3'),
+    ):
+        out = os.path.join(tmp, f"t11_fb_{codec}{ext}")
+        process_media(p_st, out, {
+            'process_audio': True, 'reverse': False,
+            'aud_codec': codec, 'aud_bitrate': 'auto', 'aud_sr': '48000',
+        }, {}, 't11_fb_' + codec)
+        assert os.path.getsize(out) > 0, f"{codec}->{ext}: empty fallback output"
+        info = probe_media_file(out)
+        assert expected in str(info.get('audio_codec') or ''), (codec, ext, info)
+        fallbacks[f"{codec}->{ext}"] = info.get('audio_codec')
+
+    # Mono Opus with a 512k request must be clamped to 256k (FFmpeg error otherwise).
+    out = os.path.join(tmp, "t11_mono_opus.ogg")
+    process_media(p_mo, out, {
+        'process_audio': True, 'reverse': False,
+        'aud_codec': 'libopus', 'aud_bitrate': '512k', 'aud_sr': '44100',
+    }, {}, 't11_mono')
+    assert os.path.getsize(out) > 0, "mono opus: empty output"
+    mono_info = probe_media_file(out)
+    br = int(str(mono_info.get('audio_bitrate') or '0k').rstrip('k'))
+    assert br <= 256, f"mono opus exceeded 256k: {br}k"
+
+    return {"encoded": encoded, "fallbacks": fallbacks, "mono_opus_kbps": br}
+
+
+def t12_audio_settings_ui():
+    """Run the Node smoke test for both audio settings panels."""
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        return {"status": "SKIP (node not installed)"}
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "scratch", "test_audio_settings_ui.js")
+    proc = subprocess.run([node, script], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, f"audio settings UI test failed:\n{proc.stdout}\n{proc.stderr}"
+    ok_lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("OK")]
+    return {"status": "PASS", "ui_checks": len(ok_lines)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true", help="skip video test")
@@ -619,6 +738,8 @@ def main():
         check("T2 grid area-conservation sweep", t2_grid_sweep)
         check("T3 image checkerboard roundtrip + proofs", lambda: t3_image(tmp))
         check("T4 audio scramble/fidelity/wrong-key", lambda: t4_audio(tmp))
+        check("T11 audio codec quality + container fallbacks", lambda: t11_audio_codec_quality(tmp))
+        check("T12 audio settings UI (JS) parity", t12_audio_settings_ui)
         check("T6 gridmap sidecar exactness", lambda: t6_gridmap(tmp))
         check("T10 blue upload buttons + full-frame image zone", lambda: t10_full_zone_and_upload_ui(tmp))
         if args.fast:

@@ -61,7 +61,7 @@ Covered fields include: `cols/rows/sid`, `enc_video/enc_audio`, `vid_format`,
 `img_format`, `aud_format`, `vid_codec`, `vid_preset`, `vid_bitrate`,
 `auto_quality_mode` (`smart|size`; default is `smart` — CRF + adaptive ceiling, up to +60% on H.264 encrypt and no headroom on decrypt — unless `--auto-quality-pct` is passed),
 `auto_quality_pct`, `vid_bitrate_envelope`, `spatial_compression_mode`,
-`zone_priority_strength`, `scramble_tune`, `grid_align` (`--grid-align off|8|16|32`), `guard_band` (`--guard-band off|0|1|2|4`), `color_invert` (`--color-invert off|full|blocks`), `use_gpu`, `resize_w/resize_h`,
+`zone_priority_strength`, `scramble_tune`, `grid_align` (`--grid-align off|8|16|32`), `guard_band` (`--guard-band off|0|1|2|4`), `color_invert` (`--color-invert off|full|blocks`), `temporal_split` (`--temporal-split off|2|4|6|8`), `temporal_interval` (`--temporal-interval <sec>`, default `1.0`), `use_gpu`, `resize_w/resize_h`,
 `no_scale`, `center_path`, `center_size`, `video_encrypt_mode`,
 `center_end_action`, `outer_end_action`, `center_aud_action`, `aud_sr`,
 `aud_codec`, `aud_bitrate`, `aud_method`, `aud_splits`, `carrier_freq`,
@@ -75,6 +75,12 @@ Covered fields include: `cols/rows/sid`, `enc_video/enc_audio`, `vid_format`,
 `--preset`/`--bitrate` are short aliases for the `vid_*` fields. Audio methods
 `band_scramble` and `combined` are available headlessly even though the UI only
 exposes `inversion`.
+
+`aud_bitrate: "auto"` (also the default when omitted) selects the maximum
+quality supported by the resolved `aud_codec`: 320k for AAC/MP3, 512k for
+stereo Opus and 256k for mono Opus, and no bitrate flag for lossless FLAC/PCM.
+If a codec cannot be muxed into `aud_format`, the best supported codec for that
+container is selected automatically instead of writing an empty file.
 
 `--encrypt-mode packed` (with `--center`) composites an **already-encrypted**
 center video into the cover without scrambling either layer; audio scrambling

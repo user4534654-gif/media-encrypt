@@ -99,6 +99,10 @@ def _probe_with_pyav(file_path, info):
             if ctx.sample_rate:
                 info['audio_sr'] = str(ctx.sample_rate)
 
+            layout = getattr(ctx, 'layout', None)
+            layout_channels = getattr(layout, 'channels', None)
+            info['audio_channels'] = len(layout_channels) if layout_channels else getattr(ctx, 'channels', None)
+
             stream_bitrate = getattr(aus, 'bit_rate', None) or getattr(ctx, 'bit_rate', None)
             if stream_bitrate:
                 info['audio_bitrate_bps'] = int(stream_bitrate)
@@ -157,36 +161,118 @@ def pick_max_video_bitrate(*bitrate_strs, fallback='3000k'):
     return fallback
 
 
-def sanitize_audio_bitrate(bitrate_str, codec=None):
-    """
-    Sanitizes and clamps the audio bitrate based on codec capabilities.
-    Returns string like '320k', '192k', or None for lossless/uncompressed codecs.
-    """
-    if not bitrate_str or bitrate_str == 'auto':
-        return '320k'
+# Single source of truth for per-codec audio quality limits (kbps).
+# The UI reads the same values from static/js/ui.js; 'auto' always resolves to
+# the best bitrate the codec accepts for the actual channel count.
+AUDIO_CODEC_LIMITS = {
+    'aac': {'min': 32, 'max': 320, 'step': 32, 'lossless': False},
+    'libmp3lame': {'min': 32, 'max': 320, 'step': 32, 'lossless': False},
+    'libopus': {'min': 32, 'max': 512, 'mono_max': 256, 'step': 32, 'lossless': False},
+    'libvorbis': {'min': 32, 'max': 500, 'step': 32, 'lossless': False},
+    'flac': {'lossless': True},
+    'pcm_s16le': {'lossless': True},
+    'pcm_s24le': {'lossless': True},
+    'alac': {'lossless': True},
+}
 
-    codec_lower = str(codec).lower() if codec else ''
-    if codec_lower in ['flac', 'pcm_s16le', 'pcm_s24le', 'alac']:
+AUDIO_CODEC_ALIASES = {
+    'opus': 'libopus',
+    'mp3': 'libmp3lame',
+    'vorbis': 'libvorbis',
+    'pcm': 'pcm_s16le',
+}
+
+# Container -> encoders the bundled FFmpeg can actually mux into it.
+AUDIO_CONTAINER_CODECS = {
+    '.wav': ('pcm_s16le', 'flac', 'pcm_s24le'),
+    '.mp3': ('libmp3lame',),
+    '.ogg': ('libopus', 'libvorbis', 'flac'),
+    '.flac': ('flac',),
+    '.m4a': ('aac', 'alac'),
+}
+
+
+def normalize_audio_codec(codec):
+    """Return the canonical encoder name for a codec/alias."""
+    c = str(codec or '').strip().lower()
+    return AUDIO_CODEC_ALIASES.get(c, c)
+
+
+AUDIO_CODEC_SAMPLE_RATES = {
+    'aac': (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000),
+    'libopus': (8000, 12000, 16000, 24000, 48000),
+}
+
+
+def sanitize_audio_sr(aud_sr, aud_codec):
+    """Snap the sample rate to one the codec supports (avoid FFmpeg failures)."""
+    try:
+        sr_int = int(aud_sr)
+    except (ValueError, TypeError):
+        sr_int = 48000
+    valid_srs = AUDIO_CODEC_SAMPLE_RATES.get(normalize_audio_codec(aud_codec))
+    if valid_srs:
+        return str(min(valid_srs, key=lambda x: abs(x - sr_int)))
+    return str(sr_int)
+
+
+def audio_codec_limits(codec, channels=None):
+    """Return min/max/step/lossless/best for a codec and channel count."""
+    c = normalize_audio_codec(codec)
+    spec = AUDIO_CODEC_LIMITS.get(c, AUDIO_CODEC_LIMITS['aac'])
+    if spec['lossless']:
+        return {'codec': c, 'min': 0, 'max': 0, 'step': 0,
+                'lossless': True, 'best': None}
+    max_kbps = spec['mono_max'] if (c == 'libopus' and channels == 1) else spec['max']
+    return {'codec': c, 'min': spec['min'], 'max': max_kbps,
+            'step': spec['step'], 'lossless': False, 'best': f"{max_kbps}k"}
+
+
+def best_audio_bitrate(codec, channels=None):
+    """Best (maximum) bitrate for a codec, or None for lossless codecs."""
+    return audio_codec_limits(codec, channels)['best']
+
+
+def sanitize_audio_bitrate(bitrate_str, codec=None, channels=None):
+    """Clamp a bitrate to the codec's limits; 'auto' selects the codec's best.
+
+    Lossless/uncompressed codecs return None (they never take -b:a).
+    """
+    limits = audio_codec_limits(codec, channels)
+    if limits['lossless']:
         return None
 
-    try:
-        val_str = str(bitrate_str).lower().replace('k', '').replace('bps', '').strip()
-        val = int(val_str)
-        if val > 10000:
-            val = round(val / 1000)
-    except Exception:
-        val = 192
-
-    if 'opus' in codec_lower:
-        val = max(32, min(val, 512))
-    elif 'mp3' in codec_lower:
-        val = max(32, min(val, 320))
-    elif 'aac' in codec_lower:
-        val = max(32, min(val, 320))
+    if not bitrate_str or str(bitrate_str).strip().lower() == 'auto':
+        val = limits['max']
     else:
-        val = max(32, min(val, 320))
+        try:
+            val_str = str(bitrate_str).lower().replace('k', '').replace('bps', '').strip()
+            val = int(val_str)
+            if val > 10000:
+                val = round(val / 1000)
+        except Exception:
+            val = limits['max']
 
-    return f"{val}k"
+    return f"{max(limits['min'], min(val, limits['max']))}k"
+
+
+def resolve_audio_output_codec(ext, requested_codec, requested_bitrate='auto', channels=None):
+    """Resolve a (codec, bitrate) pair that the output container supports.
+
+    When the requested codec cannot be muxed into the container, the best
+    supported codec for that container is chosen and its best bitrate is used.
+    Otherwise the requested bitrate is clamped to the codec's limits.
+    """
+    ext_l = str(ext or '').lower()
+    allowed = AUDIO_CONTAINER_CODECS.get(ext_l)
+    if not allowed:
+        codec = normalize_audio_codec(requested_codec) or 'aac'
+        return codec, sanitize_audio_bitrate(requested_bitrate, codec, channels)
+    req = normalize_audio_codec(requested_codec)
+    codec = req if req in allowed else allowed[0]
+    bitrate = (sanitize_audio_bitrate(requested_bitrate, codec, channels)
+               if codec == req else best_audio_bitrate(codec, channels))
+    return codec, bitrate
 
 
 def _probe_with_ffmpeg(file_path, info):
@@ -225,6 +311,17 @@ def _probe_with_ffmpeg(file_path, info):
     if sr_match:
         info['audio_sr'] = sr_match.group(1)
 
+    audio_line = next((ln for ln in metadata.splitlines() if 'Audio:' in ln), '')
+    ch_match = re.search(r'Audio:.*?,\s*(\d+)\s+channels?', audio_line)
+    if ch_match:
+        info['audio_channels'] = int(ch_match.group(1))
+    elif re.search(r',\s*mono\b', audio_line):
+        info['audio_channels'] = 1
+    elif re.search(r',\s*stereo\b', audio_line):
+        info['audio_channels'] = 2
+    elif re.search(r',\s*(?:5\.1|7\.1)\b', audio_line):
+        info['audio_channels'] = 6
+
     # Per-stream bitrates appear on the stream lines, e.g.
     #   Stream #0:0: Video: h264 (High) ... , 2000 kb/s
     video_bit = re.search(r'Video:.*?(\d+)\s+kb/s', metadata)
@@ -259,6 +356,7 @@ def probe_media_file(file_path):
         'duration_sec': None,
         'audio_codec': None,
         'audio_sr': None,
+        'audio_channels': None,
         'audio_bitrate': None,
         'audio_bitrate_bps': None,
     }

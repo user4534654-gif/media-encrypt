@@ -9,7 +9,20 @@ import imageio_ffmpeg
 creation_flags = 0
 if sys.platform == "win32":
     creation_flags = subprocess.CREATE_NO_WINDOW
-from core.crypto import seeded_shuffle, seeded_invert_mask, normalize_color_invert, pad_tile_guard_band, strip_tile_guard_band, stamp_optical_markers, restore_optical_markers, detect_optical_markers, detect_all_optical_markers, inpaint_optical_markers, check_marker_presence, _calculate_marker_boxes, forensic_marker_window
+from core.crypto import (
+    seeded_shuffle, seeded_invert_mask, normalize_color_invert,
+    pad_tile_guard_band, strip_tile_guard_band,
+    stamp_optical_markers, restore_optical_markers, detect_optical_markers,
+    detect_all_optical_markers, inpaint_optical_markers, check_marker_presence,
+    _calculate_marker_boxes, forensic_marker_window,
+    parse_temporal_split, parse_temporal_interval,
+    split_frame_into_parts, merge_parts_into_frame,
+    stamp_temporal_marker, detect_temporal_marker,
+    has_temporal_marker, inpaint_temporal_marker,
+    stamp_zone_temporal_marker, detect_zone_temporal_marker,
+    inpaint_zone_temporal_marker,
+    stamp_center_temporal_border, detect_center_temporal_border,
+)
 from core.audio import process_audio_file
 from core.grid_utils import find_best_grid, get_outer_blocks, get_blocks, get_aligned_blocks, parse_grid_align, parse_guard_band, guard_band_frame_size, guard_band_orig_size, expand_blocks_with_guard_band, get_roi_blocks, center_inner_grid
 from core.svg_generator import export_grid_to_svg, export_scrambled_grid_to_svg
@@ -817,6 +830,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     video_encrypt_mode = options.get('video_encrypt_mode', 'external') # 'external', 'center', 'both', 'packed'
     color_invert = normalize_color_invert(options.get('color_invert'))
     guard_band = parse_guard_band(options.get('guard_band'))
+    temporal_split = parse_temporal_split(options.get('temporal_split'))
+    temporal_interval = parse_temporal_interval(options.get('temporal_interval', 1.0))
     # Packed mode: the center video is already encrypted by a separate job.
     # This job only composites it, untouched, into the cover frame (cover is
     # NOT scrambled either), and on decrypt outputs just the zoomed center.
@@ -1167,6 +1182,16 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
         or (reverse and options.get('optical_markers'))
     )
     _expand_gb = bool(guard_band > 0 and proc_vid and not _has_zones)
+    _ts_normal = bool(temporal_split >= 2 and proc_vid and not _has_zones and not options.get('center'))
+    _ts_zones = bool(temporal_split >= 2 and proc_vid and _has_zones and not options.get('center'))
+    _ts_center = bool(temporal_split >= 2 and proc_vid and options.get('center') and not _has_zones and not _packed)
+    _ts_chunk_frames = max(1, int(round(fps * temporal_interval))) if (_ts_normal or _ts_zones or _ts_center) else 0
+    if _ts_normal:
+        LiveDebugger.log("TEMPORAL_SPLIT", f"Temporal Frame Split active (normal): parts={temporal_split}, interval={temporal_interval}s ({_ts_chunk_frames} frames/chunk), reverse={reverse}", level="INFO", module="VIDEO")
+    elif _ts_zones:
+        LiveDebugger.log("TEMPORAL_SPLIT", f"Temporal Frame Split active (zones): parts={temporal_split}, interval={temporal_interval}s ({_ts_chunk_frames} frames/chunk), reverse={reverse}", level="INFO", module="VIDEO")
+    elif _ts_center:
+        LiveDebugger.log("TEMPORAL_SPLIT", f"Temporal Frame Split active (center): parts={temporal_split}, interval={temporal_interval}s ({_ts_chunk_frames} frames/chunk), reverse={reverse}", level="INFO", module="VIDEO")
     if reverse and _expand_gb:
         in_w, in_h = out_w, out_h
         out_w, out_h = guard_band_orig_size(in_w, in_h, cols, rows, guard_band)
@@ -1611,13 +1636,24 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
     if has_audio:
         aud_c = options.get('aud_codec', 'aac')
         aud_sr = str(options.get('aud_sr', '48000'))
-        from core.metadata_prober import sanitize_audio_bitrate
-        aud_b = sanitize_audio_bitrate(options.get('aud_bitrate', '320k'), aud_c)
-        if aud_b and aud_c not in ['pcm_s16le', 'flac']:
+        from core.metadata_prober import sanitize_audio_bitrate, sanitize_audio_sr
+        aud_channels = options.get('aud_channels')
+        if not aud_channels:
+            try:
+                import soundfile as _sf_ch
+                aud_channels = _sf_ch.info(temp_aud).channels if os.path.exists(temp_aud) else None
+            except Exception:
+                aud_channels = None
+        aud_b = sanitize_audio_bitrate(options.get('aud_bitrate', 'auto'), aud_c, channels=aud_channels)
+        aud_sr = sanitize_audio_sr(aud_sr, aud_c)
+        if aud_b:
             cmd.extend(['-c:a', aud_c, '-b:a', aud_b, '-ar', aud_sr])
         else:
             cmd.extend(['-c:a', aud_c, '-ar', aud_sr])
-        cmd.append('-shortest')
+        # Keep the full expanded video when temporal split is encrypting:
+        # audio stays at its original duration unless the user supplied a longer track.
+        if not (not reverse and (_ts_normal or _ts_zones or _ts_center)):
+            cmd.append('-shortest')
     else:
         cmd.extend(['-an'])
     cmd.append(output_path)
@@ -1690,8 +1726,10 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
         if has_center_aud_out:
             aud_c = options.get('aud_codec', 'aac')
             aud_sr = str(options.get('aud_sr', '48000'))
-            aud_b = sanitize_audio_bitrate(options.get('aud_bitrate', '320k'), aud_c)
-            if aud_b and aud_c not in ['pcm_s16le', 'flac']:
+            # Center extracted audio is always mono, so clamp codecs like libopus to mono limits.
+            aud_b = sanitize_audio_bitrate(options.get('aud_bitrate', 'auto'), aud_c, channels=1)
+            aud_sr = sanitize_audio_sr(aud_sr, aud_c)
+            if aud_b:
                 cmd_center.extend(['-c:a', aud_c, '-b:a', aud_b, '-ar', aud_sr])
             else:
                 cmd_center.extend(['-c:a', aud_c, '-ar', aud_sr])
@@ -1792,6 +1830,229 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
         accumulated_c = 0.0         # fractional center-frame index
         center_read_cursor = 0      # how many frames we've sequentially read from cap_center
 
+        # Temporal frame split state (Step 1: Normal, Step 2: Spatial Zones)
+        _ts_enc_buf = []
+        _ts_dec_runs = {}           # part_idx -> list of unscrambled frames in current cycle
+        _ts_dec_last_part = None
+        _ts_z_enc_buf = []          # list of (frame, active_segs)
+        _ts_z_dec_runs = {}         # part_idx -> list of (unscrambled_frame, zone_rois)
+        _ts_z_dec_last_part = None
+        _ts_c_enc_buf = []          # list of (outer_frame, center_frame_or_None)
+        _ts_c_dec_runs = {}         # part_idx -> list of (restored_outer, center_frame_to_write)
+        _ts_c_dec_last_part = None
+
+        def _ts_flush_center_enc_buf():
+            if not _ts_c_enc_buf:
+                return
+            for p_idx in range(temporal_split):
+                for (o_src, c_src) in _ts_c_enc_buf:
+                    if video_encrypt_mode in ['external', 'both']:
+                        o_part = split_frame_into_parts(o_src, temporal_split, out_w, out_h)[p_idx]
+                    else:
+                        o_part = o_src
+                    nf = np.zeros((enc_h, enc_w, 3), dtype=np.uint8)
+                    if video_encrypt_mode in ['external', 'both']:
+                        outer_inv_mask = seeded_invert_mask(N_outer, seed) if color_invert == 'blocks' else None
+                        for j in range(N_outer):
+                            x1, y1, x2, y2 = src_blocks_outer[j]
+                            tile = o_part[y1:y2, x1:x2]
+                            if color_invert == 'full' or (outer_inv_mask is not None and outer_inv_mask[j]):
+                                tile = cv2.bitwise_not(tile)
+                            idx = shuffled_outer[j]
+                            dx1, dy1, dx2, dy2 = enc_blocks[idx]
+                            nf[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+                    else:
+                        for idx in outer_indices:
+                            sx1, sy1, sx2, sy2 = all_blocks[idx]
+                            dx1, dy1, dx2, dy2 = enc_blocks[idx]
+                            nf[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                o_part[sy1:sy2, sx1:sx2], dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+                    if c_src is not None:
+                        c_part = split_frame_into_parts(c_src, temporal_split, cw, ch)[p_idx] if video_encrypt_mode in ['center', 'both'] else c_src
+                        if video_encrypt_mode in ['center', 'both']:
+                            c_inv = seeded_invert_mask(cols_inner * rows_inner, seed) if color_invert == 'blocks' else None
+                            sc = np.zeros((ch_enc, cw_enc, 3), dtype=np.uint8)
+                            for i in range(cols_inner * rows_inner):
+                                t_idx = dest_to_src_center[i]
+                                sx1, sy1, sx2, sy2 = center_blocks[t_idx]
+                                dx1, dy1, dx2, dy2 = enc_center_blocks[i]
+                                tile = c_part[sy1:sy2, sx1:sx2]
+                                if color_invert == 'full' or (c_inv is not None and c_inv[t_idx]):
+                                    tile = cv2.bitwise_not(tile)
+                                sc[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                                    tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+                            c_part = sc
+                        elif _expand_gb:
+                            c_part = _resize_frame(c_part, cw_enc, ch_enc)
+                        nf[cy1_enc:cy2_enc, cx1_enc:cx2_enc] = c_part
+                    nf = stamp_center_temporal_border(nf, cx1_enc, cy1_enc, cx2_enc, cy2_enc, p_idx, temporal_split)
+                    write_pipe_frame(proc, nf.tobytes())
+            _ts_c_enc_buf.clear()
+
+        def _ts_flush_center_dec_cycle():
+            if not _ts_c_dec_runs:
+                return
+            runs = [_ts_c_dec_runs.get(p_idx, []) for p_idx in range(temporal_split)]
+            max_len = max((len(r) for r in runs), default=0)
+            if max_len <= 0:
+                _ts_c_dec_runs.clear()
+                return
+            base_run = runs[0] if runs[0] else next((r for r in runs if r), [])
+            for k in range(max_len):
+                base_o, base_c = base_run[min(k, len(base_run) - 1)]
+                if video_encrypt_mode in ['external', 'both']:
+                    o_parts = [r[min(k, len(r) - 1)][0] if r else None for r in runs]
+                    out_o = merge_parts_into_frame(o_parts, temporal_split, out_w, out_h)
+                else:
+                    out_o = base_o
+                write_pipe_frame(proc, out_o.tobytes())
+                if proc_center:
+                    if video_encrypt_mode in ['center', 'both']:
+                        c_parts = [r[min(k, len(r) - 1)][1] if r else None for r in runs]
+                        out_c = merge_parts_into_frame(c_parts, temporal_split, cw, ch)
+                    else:
+                        out_c = cv2.resize(base_c, (cw, ch))
+                    write_pipe_frame(proc_center, out_c.tobytes())
+            _ts_c_dec_runs.clear()
+
+        def _ts_zone_local_scramble(zone_img, s_blocks, s_mapping, ox, oy, reverse_mode=False):
+            zh_z, zw_z = zone_img.shape[:2]
+            out_z = np.zeros((zh_z, zw_z, 3), dtype=np.uint8)
+            _mask = seeded_invert_mask(len(s_blocks), seed) if color_invert == 'blocks' else None
+            for i_b in range(len(s_blocks)):
+                t_b = s_mapping[i_b]
+                sx1, sy1, sx2, sy2 = s_blocks[t_b]
+                dx1, dy1, dx2, dy2 = s_blocks[i_b]
+                lsx1, lsy1, lsx2, lsy2 = max(0, sx1 - ox), max(0, sy1 - oy), min(zw_z, sx2 - ox), min(zh_z, sy2 - oy)
+                ldx1, ldy1, ldx2, ldy2 = max(0, dx1 - ox), max(0, dy1 - oy), min(zw_z, dx2 - ox), min(zh_z, dy2 - oy)
+                if lsx2 <= lsx1 or lsy2 <= lsy1 or ldx2 <= ldx1 or ldy2 <= ldy1:
+                    continue
+                tile = zone_img[lsy1:lsy2, lsx1:lsx2]
+                if color_invert == 'full' or (_mask is not None and _mask[i_b if reverse_mode else t_b]):
+                    tile = cv2.bitwise_not(tile)
+                dw_b, dh_b = ldx2 - ldx1, ldy2 - ldy1
+                if reverse_mode:
+                    out_z[ldy1:ldy2, ldx1:ldx2] = strip_tile_guard_band(tile, dw_b, dh_b, guard_band)
+                else:
+                    out_z[ldy1:ldy2, ldx1:ldx2] = pad_tile_guard_band(tile, dw_b, dh_b, guard_band, shrink_to_fit=True)
+            return out_z
+
+        def _ts_flush_zone_enc_buf():
+            if not _ts_z_enc_buf:
+                return
+            for p_idx in range(temporal_split):
+                for (src_f, segs) in _ts_z_enc_buf:
+                    nf = src_f.copy()
+                    for seg in segs:
+                        s_roi = seg.get("roi")
+                        if not s_roi:
+                            continue
+                        px1, py1, px2, py2 = _resolve_zone_pixels(s_roi, out_w, out_h)
+                        if px2 <= px1 or py2 <= py1:
+                            continue
+                        zw_z, zh_z = px2 - px1, py2 - py1
+                        z_crop = src_f[py1:py2, px1:px2]
+                        z_parts = split_frame_into_parts(z_crop, temporal_split, zw_z, zh_z)
+                        z_part = z_parts[p_idx]
+                        nf[py1:py2, px1:px2] = _ts_zone_local_scramble(
+                            z_part, seg["blocks"], seg["mapping"], px1, py1, reverse_mode=False)
+                        if options.get('optical_markers'):
+                            nf, _ = stamp_optical_markers(nf, px1, py1, px2, py2, placement=placement)
+                            nf = stamp_zone_temporal_marker(nf, px1, py1, px2, py2, p_idx, temporal_split, placement=placement)
+                    if not options.get('optical_markers'):
+                        nf = stamp_temporal_marker(nf, p_idx, temporal_split)
+                    write_pipe_frame(proc, nf.tobytes())
+            _ts_z_enc_buf.clear()
+
+        def _ts_flush_zone_dec_cycle():
+            if not _ts_z_dec_runs:
+                return
+            runs = [_ts_z_dec_runs.get(p_idx, []) for p_idx in range(temporal_split)]
+            max_len = max((len(r) for r in runs), default=0)
+            if max_len <= 0:
+                _ts_z_dec_runs.clear()
+                return
+            # Prefer Part 0 frames for the unencrypted background so extra tail is trimmed cleanly.
+            base_run = runs[0] if runs[0] else next((r for r in runs if r), [])
+            for k in range(max_len):
+                base_frame, zone_boxes = base_run[min(k, len(base_run) - 1)]
+                out_f = base_frame.copy()
+                for (px1, py1, px2, py2) in zone_boxes:
+                    zw_z, zh_z = px2 - px1, py2 - py1
+                    if zw_z <= 0 or zh_z <= 0:
+                        continue
+                    part_crops = []
+                    for r in runs:
+                        if not r:
+                            part_crops.append(None)
+                        else:
+                            rf, _ = r[min(k, len(r) - 1)]
+                            part_crops.append(rf[py1:py2, px1:px2])
+                    out_f[py1:py2, px1:px2] = merge_parts_into_frame(part_crops, temporal_split, zw_z, zh_z)
+                write_pipe_frame(proc, out_f.tobytes())
+            _ts_z_dec_runs.clear()
+
+        def _ts_scramble_single(src_frame, part_idx):
+            nf = np.zeros((enc_h, enc_w, 3), dtype=np.uint8) if _expand_gb else src_frame.copy()
+            _mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
+            for i in range(n_blocks):
+                t_idx = dest_to_src[i]
+                sx1, sy1, sx2, sy2 = all_blocks[t_idx]
+                dx1, dy1, dx2, dy2 = enc_blocks[i]
+                tile = src_frame[sy1:sy2, sx1:sx2]
+                if color_invert == 'full' or (_mask is not None and _mask[t_idx]):
+                    tile = cv2.bitwise_not(tile)
+                nf[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
+                    tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+            return stamp_temporal_marker(nf, part_idx, temporal_split)
+
+        def _ts_unscramble_single(enc_frame):
+            nf = enc_frame[0:out_h, 0:out_w].copy() if _expand_gb else enc_frame.copy()
+            _mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
+            for i in range(n_blocks):
+                t_idx = dest_to_src[i]
+                sx1, sy1, sx2, sy2 = enc_blocks[t_idx]
+                dx1, dy1, dx2, dy2 = all_blocks[i]
+                tile = enc_frame[sy1:sy2, sx1:sx2]
+                if color_invert == 'full' or (_mask is not None and _mask[i]):
+                    tile = cv2.bitwise_not(tile)
+                nf[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
+                    tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+            return nf
+
+        def _ts_flush_enc_buf():
+            if not _ts_enc_buf:
+                return
+            per_part = [[] for _ in range(temporal_split)]
+            for src_f in _ts_enc_buf:
+                split_parts = split_frame_into_parts(src_f, temporal_split, out_w, out_h)
+                for p_idx in range(temporal_split):
+                    per_part[p_idx].append(split_parts[p_idx])
+            for p_idx in range(temporal_split):
+                for p_frame in per_part[p_idx]:
+                    write_pipe_frame(proc, _ts_scramble_single(p_frame, p_idx).tobytes())
+            _ts_enc_buf.clear()
+
+        def _ts_flush_dec_cycle():
+            if not _ts_dec_runs:
+                return
+            runs = [_ts_dec_runs.get(p_idx, []) for p_idx in range(temporal_split)]
+            max_len = max((len(r) for r in runs), default=0)
+            if max_len <= 0:
+                _ts_dec_runs.clear()
+                return
+            for k in range(max_len):
+                parts_k = []
+                for r in runs:
+                    if not r:
+                        parts_k.append(None)
+                    else:
+                        parts_k.append(r[min(k, len(r) - 1)])
+                merged = merge_parts_into_frame(parts_k, temporal_split, out_w, out_h)
+                write_pipe_frame(proc, merged.tobytes())
+            _ts_dec_runs.clear()
+
         while frame_count < output_total_frames:
             # ── Read outer frame ─────────────────────────────────────────
             ret, frame = cap.read()
@@ -1842,8 +2103,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                     _steer_now = _steer_strength
             _steer_active = bool(_steer_base_on and _steer_now > 0)
 
-            # In optical marker decrypt mode, presence is checked per-zone inside the frame processor
-            if reverse and options.get('optical_markers'):
+            # In optical marker or temporal-split zone decrypt mode, presence is checked per-frame inside the frame processor
+            if reverse and (options.get('optical_markers') or _ts_zones):
                 is_in_patch = True
 
             if proc_vid and is_in_patch:
@@ -2048,12 +2309,57 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                             # restore, no separate _center file).
                             zoomed = _resize_frame(center_frame, out_w, out_h)
                             write_pipe_frame(proc, zoomed.tobytes())
+                        elif _ts_center:
+                            c_part_idx = detect_center_temporal_border(frame, cx1_enc, cy1_enc, cx2_enc, cy2_enc, temporal_split)
+                            if (_ts_c_dec_last_part is not None
+                                    and c_part_idx < _ts_c_dec_last_part
+                                    and _ts_c_dec_runs):
+                                _ts_flush_center_dec_cycle()
+                            _ts_c_dec_runs.setdefault(c_part_idx, []).append((restored_frame, center_frame_to_write))
+                            _ts_c_dec_last_part = c_part_idx
                         else:
                             write_pipe_frame(proc, restored_frame.tobytes())
                             if proc_center:
                                 center_out = cv2.resize(center_frame_to_write, (cw, ch))
                                 write_pipe_frame(proc_center, center_out.tobytes())
                     else:
+                        if _ts_center:
+                            c_buf_frame = None
+                            if cap_center:
+                                target_c_idx = int(accumulated_c)
+                                while center_read_cursor <= target_c_idx:
+                                    rc, fc = cap_center.read()
+                                    if not rc:
+                                        center_exhausted = True
+                                        break
+                                    last_center_frame = fc
+                                    center_read_cursor += 1
+                                if center_exhausted:
+                                    if center_end_action == 'loop':
+                                        cap_center.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                                        center_read_cursor = 0
+                                        accumulated_c = 0.0
+                                        center_exhausted = False
+                                        rc, fc = cap_center.read()
+                                        if rc:
+                                            last_center_frame = fc
+                                            center_read_cursor = 1
+                                    elif center_end_action == 'black':
+                                        last_center_frame = np.zeros((ch, cw, 3), dtype=np.uint8)
+                                accumulated_c += frame_step_c
+                                if last_center_frame is not None:
+                                    c_buf_frame = _resize_frame(last_center_frame, cw, ch)
+                            _ts_c_enc_buf.append((frame.copy(), c_buf_frame))
+                            if len(_ts_c_enc_buf) >= _ts_chunk_frames:
+                                _ts_flush_center_enc_buf()
+                            frame_count += 1
+                            if frame_count % 3 == 0:
+                                is_cancelled_cb = options.get('is_cancelled')
+                                if is_cancelled_cb and is_cancelled_cb():
+                                    raise RuntimeError("Processing cancelled by user")
+                            if total_frames > 0 and frame_count % 5 == 0:
+                                progress_dict[task_id] = int((frame_count / max(output_total_frames, 1)) * 100)
+                            continue
                         # ── Encrypt outer background ──────────────────────
                         new_frame = np.zeros((enc_h, enc_w, 3), dtype=np.uint8)
                         if video_encrypt_mode in ['external', 'both']:
@@ -2177,23 +2483,45 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                     _run_zone_forensic(z)
 
                         if active_marker_zones:
-                            new_frame = frame.copy()
-                            for z in active_marker_zones:
-                                s_blocks = z["blocks"]
-                                s_mapping = z["mapping"]
-                                n_s_blocks = len(s_blocks)
-                                for i in range(n_s_blocks):
-                                    t_idx = s_mapping[i]
-                                    sx1, sy1, sx2, sy2 = s_blocks[t_idx]
-                                    dx1, dy1, dx2, dy2 = s_blocks[i]
-                                    tile = frame[sy1:sy2, sx1:sx2]
-                                    dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
-                                    new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
+                            if _ts_zones:
+                                z0x1, z0y1, z0x2, z0y2 = active_marker_zones[0]["pixel_roi"]
+                                part_idx = detect_zone_temporal_marker(frame, z0x1, z0y1, z0x2, z0y2, temporal_split, placement=placement)
+                                new_frame = frame.copy()
+                                z_boxes = []
+                                for z in active_marker_zones:
+                                    px1, py1, px2, py2 = z["pixel_roi"]
+                                    new_frame[py1:py2, px1:px2] = _ts_zone_local_scramble(
+                                        frame[py1:py2, px1:px2], z["blocks"], z["mapping"], px1, py1, reverse_mode=True)
+                                    new_frame = inpaint_optical_markers(new_frame, px1, py1, px2, py2, placement=placement)
+                                    new_frame = inpaint_zone_temporal_marker(new_frame, px1, py1, px2, py2, temporal_split, placement=placement)
+                                    z_boxes.append((px1, py1, px2, py2))
+                                if (_ts_z_dec_last_part is not None
+                                        and part_idx < _ts_z_dec_last_part
+                                        and _ts_z_dec_runs):
+                                    _ts_flush_zone_dec_cycle()
+                                _ts_z_dec_runs.setdefault(part_idx, []).append((new_frame, z_boxes))
+                                _ts_z_dec_last_part = part_idx
+                            else:
+                                new_frame = frame.copy()
+                                for z in active_marker_zones:
+                                    s_blocks = z["blocks"]
+                                    s_mapping = z["mapping"]
+                                    n_s_blocks = len(s_blocks)
+                                    for i in range(n_s_blocks):
+                                        t_idx = s_mapping[i]
+                                        sx1, sy1, sx2, sy2 = s_blocks[t_idx]
+                                        dx1, dy1, dx2, dy2 = s_blocks[i]
+                                        tile = frame[sy1:sy2, sx1:sx2]
+                                        dw_blk, dh_blk = dx2 - dx1, dy2 - dy1
+                                        new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(tile, dw_blk, dh_blk, guard_band)
 
-                                px1, py1, px2, py2 = z["pixel_roi"]
-                                new_frame = inpaint_optical_markers(new_frame, px1, py1, px2, py2, placement=placement)
-                            write_pipe_frame(proc, new_frame.tobytes())
+                                    px1, py1, px2, py2 = z["pixel_roi"]
+                                    new_frame = inpaint_optical_markers(new_frame, px1, py1, px2, py2, placement=placement)
+                                write_pipe_frame(proc, new_frame.tobytes())
                         else:
+                            if _ts_zones and _ts_z_dec_runs:
+                                _ts_flush_zone_dec_cycle()
+                                _ts_z_dec_last_part = None
                             write_pipe_frame(proc, frame.tobytes())
 
                     elif not reverse and segment_lookup:
@@ -2205,6 +2533,18 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                         # markers are stamped afterwards (forced 'outside').
                         active_segs = [s for s in segment_lookup if s["start"] <= current_sec <= s["end"]]
                         if active_segs:
+                            if _ts_zones and not (cap_center and options.get('center_in_zone', True)):
+                                _ts_z_enc_buf.append((frame.copy(), active_segs))
+                                if len(_ts_z_enc_buf) >= _ts_chunk_frames:
+                                    _ts_flush_zone_enc_buf()
+                                frame_count += 1
+                                if frame_count % 3 == 0:
+                                    is_cancelled_cb = options.get('is_cancelled')
+                                    if is_cancelled_cb and is_cancelled_cb():
+                                        raise RuntimeError("Processing cancelled by user")
+                                if total_frames > 0 and frame_count % 5 == 0:
+                                    progress_dict[task_id] = int((frame_count / max(output_total_frames, 1)) * 100)
+                                continue
                             use_zone_center = bool(cap_center and options.get('center_in_zone', True))
                             center_patch = None
                             if use_zone_center:
@@ -2277,6 +2617,8 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                         new_frame, _k, _c, _m, _steer_now)
                             write_pipe_frame(proc, new_frame.tobytes())
                         else:
+                            if _ts_zones and _ts_z_enc_buf:
+                                _ts_flush_zone_enc_buf()
                             write_pipe_frame(proc, frame.tobytes())
 
                     elif reverse and segment_lookup:
@@ -2285,10 +2627,53 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                         # per the effective layout via _get_effective_roi_blocks).
                         matched_seg = None
                         for s_info in segment_lookup:
-                            if s_info["start"] <= current_sec <= s_info["end"]:
+                            # When temporal split is encrypting, a segment [start, end]
+                            # expands in time by temporal_split, so match directly by
+                            # temporal marker when _ts_zones is active.
+                            if _ts_zones or (s_info["start"] <= current_sec <= s_info["end"]):
                                 matched_seg = s_info
-                                break
+                                if not _ts_zones:
+                                    break
                         if matched_seg and matched_seg["blocks"]:
+                            if _ts_zones:
+                                if not has_temporal_marker(frame, temporal_split):
+                                    if _ts_z_dec_runs:
+                                        _ts_flush_zone_dec_cycle()
+                                        _ts_z_dec_last_part = None
+                                    write_pipe_frame(proc, frame.tobytes())
+                                    frame_count += 1
+                                    if frame_count % 3 == 0:
+                                        is_cancelled_cb = options.get('is_cancelled')
+                                        if is_cancelled_cb and is_cancelled_cb():
+                                            raise RuntimeError("Processing cancelled by user")
+                                    if total_frames > 0 and frame_count % 5 == 0:
+                                        progress_dict[task_id] = int((frame_count / max(output_total_frames, 1)) * 100)
+                                    continue
+                                s_roi_z = matched_seg.get("roi")
+                                if s_roi_z:
+                                    px1, py1, px2, py2 = _resolve_zone_pixels(s_roi_z, out_w, out_h)
+                                else:
+                                    px1, py1, px2, py2 = 0, 0, out_w, out_h
+                                part_idx = detect_temporal_marker(frame, temporal_split)
+                                new_frame = frame.copy()
+                                new_frame[py1:py2, px1:px2] = _ts_zone_local_scramble(
+                                    frame[py1:py2, px1:px2], matched_seg["blocks"], matched_seg["mapping"],
+                                    px1, py1, reverse_mode=True)
+                                new_frame = inpaint_temporal_marker(new_frame, temporal_split)
+                                if (_ts_z_dec_last_part is not None
+                                        and part_idx < _ts_z_dec_last_part
+                                        and _ts_z_dec_runs):
+                                    _ts_flush_zone_dec_cycle()
+                                _ts_z_dec_runs.setdefault(part_idx, []).append((new_frame, [(px1, py1, px2, py2)]))
+                                _ts_z_dec_last_part = part_idx
+                                frame_count += 1
+                                if frame_count % 3 == 0:
+                                    is_cancelled_cb = options.get('is_cancelled')
+                                    if is_cancelled_cb and is_cancelled_cb():
+                                        raise RuntimeError("Processing cancelled by user")
+                                if total_frames > 0 and frame_count % 5 == 0:
+                                    progress_dict[task_id] = int((frame_count / max(output_total_frames, 1)) * 100)
+                                continue
                             s_blocks = matched_seg["blocks"]
                             s_mapping = matched_seg["mapping"]
                             n_s_blocks = len(s_blocks)
@@ -2367,7 +2752,22 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
 
                         write_pipe_frame(proc, new_frame.tobytes())
                     else:
-                        if reverse:
+                        if _ts_normal:
+                            if reverse:
+                                part_idx = detect_temporal_marker(frame, temporal_split)
+                                unscr = _ts_unscramble_single(frame)
+                                # A transition back to an earlier part index starts a new cycle.
+                                if (_ts_dec_last_part is not None
+                                        and part_idx < _ts_dec_last_part
+                                        and _ts_dec_runs):
+                                    _ts_flush_dec_cycle()
+                                _ts_dec_runs.setdefault(part_idx, []).append(unscr)
+                                _ts_dec_last_part = part_idx
+                            else:
+                                _ts_enc_buf.append(frame.copy())
+                                if len(_ts_enc_buf) >= _ts_chunk_frames:
+                                    _ts_flush_enc_buf()
+                        elif reverse:
                             new_frame = frame[0:out_h, 0:out_w].copy() if _expand_gb else frame.copy()
                             _full_inv_mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
                             for i in range(n_blocks):
@@ -2379,6 +2779,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                     tile = cv2.bitwise_not(tile)
                                 new_frame[dy1:dy2, dx1:dx2] = strip_tile_guard_band(
                                     tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
+                            write_pipe_frame(proc, new_frame.tobytes())
                         else:
                             new_frame = np.zeros((enc_h, enc_w, 3), dtype=np.uint8) if _expand_gb else frame.copy()
                             _full_inv_mask = seeded_invert_mask(n_blocks, seed) if color_invert == 'blocks' else None
@@ -2391,7 +2792,7 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
                                     tile = cv2.bitwise_not(tile)
                                 new_frame[dy1:dy2, dx1:dx2] = pad_tile_guard_band(
                                     tile, dx2 - dx1, dy2 - dy1, guard_band if _expand_gb else 0)
-                        write_pipe_frame(proc, new_frame.tobytes())
+                            write_pipe_frame(proc, new_frame.tobytes())
 
             else:
                 write_pipe_frame(proc, frame.tobytes())
@@ -2408,6 +2809,23 @@ def process_video_file(input_path, output_path, options, progress_dict, task_id)
 
             if total_frames > 0 and frame_count % 5 == 0:
                 progress_dict[task_id] = int((frame_count / max(output_total_frames, 1)) * 100)
+
+        # Flush any trailing partial temporal split chunk/cycle
+        if _ts_normal:
+            if reverse:
+                _ts_flush_dec_cycle()
+            else:
+                _ts_flush_enc_buf()
+        elif _ts_zones:
+            if reverse:
+                _ts_flush_zone_dec_cycle()
+            else:
+                _ts_flush_zone_enc_buf()
+        elif _ts_center:
+            if reverse:
+                _ts_flush_center_dec_cycle()
+            else:
+                _ts_flush_center_enc_buf()
 
     finally:
         _close_ffmpeg_proc(proc, name="FFmpeg Main")

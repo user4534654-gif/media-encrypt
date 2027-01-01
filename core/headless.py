@@ -118,6 +118,10 @@ def _add_processing_args(sp, decrypt=False):
                     help='tile guard band padding in px per side (seam protection)')
     sp.add_argument('--color-invert', dest='color_invert', choices=('off', 'full', 'blocks'),
                     help='color inversion mode: full frame or 50/50 seeded blocks')
+    sp.add_argument('--temporal-split', dest='temporal_split', choices=('off', '2', '4', '6', '8'),
+                    help='split video frames into even parts alternating over time (higher quality)')
+    sp.add_argument('--temporal-interval', dest='temporal_interval', type=float,
+                    help='seconds between temporal split part switches (default 1.0)')
     sp.add_argument('--gpu', dest='use_gpu', action='store_true', default=None)
     sp.add_argument('--no-gpu', dest='use_gpu', action='store_false', default=None)
 
@@ -233,7 +237,7 @@ PROCESS_FIELDS = (
     'cols', 'rows', 'sid', 'enc_video', 'enc_audio', 'vid_format', 'img_format', 'aud_format',
     'vid_codec', 'vid_preset', 'vid_bitrate', 'auto_quality_mode', 'auto_quality_pct',
     'vid_bitrate_envelope', 'spatial_compression_mode', 'zone_priority_strength',
-    'scramble_tune', 'grid_align', 'guard_band', 'color_invert', 'use_gpu', 'resize_w', 'resize_h', 'no_scale',
+    'scramble_tune', 'grid_align', 'guard_band', 'color_invert', 'temporal_split', 'temporal_interval', 'use_gpu', 'resize_w', 'resize_h', 'no_scale',
     'center_path', 'center_size', 'video_encrypt_mode', 'center_end_action',
     'outer_end_action', 'center_aud_action', 'aud_sr', 'aud_codec', 'aud_bitrate',
     'aud_method', 'aud_splits', 'carrier_freq', 'aud_track', 'vol_factor',

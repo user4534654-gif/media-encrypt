@@ -43,7 +43,7 @@ function collectSettings() {
         a_sr_slider: val('a_sr_slider', '48000'),
         a_codec: val('a_codec', 'auto'),
         a_bit_slider: val('a_bit_slider', '320'),
-        a_bit_auto: chk('a_bit_auto', false),
+        a_bit_auto: chk('a_bit_auto', true),
         cols: val('cols', '10'),
         rows: val('rows', '10'),
         sid: val('sid', ''),
@@ -57,7 +57,7 @@ function collectSettings() {
         audio_sr_slider: val('audio_sr_slider', '48000'),
         audio_codec: val('audio_codec', 'auto'),
         audio_bit_slider: val('audio_bit_slider', '320'),
-        audio_bit_auto: chk('audio_bit_auto', false),
+        audio_bit_auto: chk('audio_bit_auto', true),
         audio_fmt: val('audio_fmt', 'auto'),
         decKey: val('decKey', ''),
         aud_method: val('aud_method', 'inversion'),
@@ -86,6 +86,8 @@ function collectSettings() {
         vidAdvancedToggle: chk('vidAdvancedToggle', false),
         vidQualityAdvancedToggle: chk('vidQualityAdvancedToggle', false),
         vidColorInvert: val('vidColorInvert', 'off'),
+        vidTemporalSplit: val('vidTemporalSplit', 'off'),
+        vidTemporalInterval: val('vidTemporalInterval', '1.0'),
         imgAdvancedToggle: chk('imgAdvancedToggle', false),
         imgColorInvert: val('imgColorInvert', 'off'),
         saveKeyFile: chk('saveKeyFile', true),
@@ -253,12 +255,15 @@ function applySettingsObject(settings) {
         if (typeof toggleAudioSrAuto === 'function') toggleAudioSrAuto(document.getElementById('a_sr_auto') ? document.getElementById('a_sr_auto').checked : true, 'video');
 
         setVal('a_codec', settings.a_codec);
+        if (typeof syncCodecWithContainer === 'function') syncCodecWithContainer('video');
         if (typeof onAudioCodecChanged === 'function') onAudioCodecChanged('video');
         const aBitSliderEl = document.getElementById('a_bit_slider');
         if (aBitSliderEl && settings.a_bit_slider) {
             aBitSliderEl.value = settings.a_bit_slider;
         }
-        if (settings.a_bit_auto !== undefined) {
+        const aCodecEl = document.getElementById('a_codec');
+        const aLossless = aCodecEl && getCodecBitrateConfig(aCodecEl.value).lossless;
+        if (settings.a_bit_auto !== undefined && !aLossless) {
             setChecked('a_bit_auto', settings.a_bit_auto);
             if (typeof toggleAudioBitAuto === 'function') toggleAudioBitAuto(settings.a_bit_auto, 'video');
         } else {
@@ -291,19 +296,22 @@ function applySettingsObject(settings) {
         if (settings.audio_sr_auto !== undefined) setChecked('audio_sr_auto', settings.audio_sr_auto);
         syncAudioSrLabel('audio');
         if (typeof toggleAudioSrAuto === 'function') toggleAudioSrAuto(document.getElementById('audio_sr_auto') ? document.getElementById('audio_sr_auto').checked : true, 'audio');
+        setVal('audio_fmt', settings.audio_fmt);
         setVal('audio_codec', settings.audio_codec);
+        if (typeof syncCodecWithContainer === 'function') syncCodecWithContainer('audio');
         if (typeof onAudioCodecChanged === 'function') onAudioCodecChanged('audio');
         const audioBitSliderEl = document.getElementById('audio_bit_slider');
         if (audioBitSliderEl && settings.audio_bit_slider) {
             audioBitSliderEl.value = settings.audio_bit_slider;
         }
-        if (settings.audio_bit_auto !== undefined) {
+        const audioCodecEl = document.getElementById('audio_codec');
+        const audioLossless = audioCodecEl && getCodecBitrateConfig(audioCodecEl.value).lossless;
+        if (settings.audio_bit_auto !== undefined && !audioLossless) {
             setChecked('audio_bit_auto', settings.audio_bit_auto);
             if (typeof toggleAudioBitAuto === 'function') toggleAudioBitAuto(settings.audio_bit_auto, 'audio');
         } else {
             if (typeof syncAudioBitLabel === 'function') syncAudioBitLabel('audio');
         }
-        setVal('audio_fmt', settings.audio_fmt);
         setVal('decKey', settings.decKey);
         
         setVal('aud_method', settings.aud_method || 'inversion');
@@ -357,6 +365,10 @@ function applySettingsObject(settings) {
         setVal('imgGuardBand', settings.imgGuardBand || 'off');
         setChecked('vidAdvancedToggle', settings.vidAdvancedToggle === true);
         setVal('vidColorInvert', settings.vidColorInvert || 'off');
+        setVal('vidTemporalSplit', settings.vidTemporalSplit || 'off');
+        setVal('vidTemporalInterval', settings.vidTemporalInterval || '1.0');
+        var _tsIvRow = document.getElementById('vidTemporalIntervalRow');
+        if (_tsIvRow) _tsIvRow.style.display = (settings.vidTemporalSplit && settings.vidTemporalSplit !== 'off') ? 'block' : 'none';
         if (typeof toggleAdvancedSettings === 'function') toggleAdvancedSettings('vid', settings.vidAdvancedToggle === true);
         if (typeof toggleQualityAdvancedSettings === 'function') toggleQualityAdvancedSettings(settings.vidQualityAdvancedToggle === true);
         setChecked('imgAdvancedToggle', settings.imgAdvancedToggle === true);
@@ -419,7 +431,7 @@ function initAutoSave() {
         'img_cols', 'img_rows', 'img_sid', 'carrier_freq_slider', 'audio_sr_slider', 'audio_sr_auto', 'audio_codec',
         'audio_bit_slider', 'audio_bit_auto', 'audio_fmt', 'decKey', 'aud_method', 'aud_splits', 'aud_seed', 'aud_vol_factor_slider',
         'v_aud_method', 'v_aud_splits', 'vol_factor_slider', 'trackLSourceSelect', 'trackRSourceSelect', 'trackLEncCheckbox', 'trackREncCheckbox', 'center_size', 'img_center_size',
-        'outer_end_action', 'center_end_action', 'center_aud_action', 'exportSvg', 'imgExportSvg', 'useGpu', 'scrambleTune', 'gridAlign', 'vidGuardBand', 'imgGuardBand', 'vidAdvancedToggle', 'vidQualityAdvancedToggle', 'vidColorInvert', 'imgAdvancedToggle', 'imgColorInvert', 'saveKeyFile', 'imgSaveKeyFile', 'audSaveKeyFile',
+        'outer_end_action', 'center_end_action', 'center_aud_action', 'exportSvg', 'imgExportSvg', 'useGpu', 'scrambleTune', 'gridAlign', 'vidGuardBand', 'imgGuardBand', 'vidAdvancedToggle', 'vidQualityAdvancedToggle', 'vidColorInvert', 'vidTemporalSplit', 'vidTemporalInterval', 'imgAdvancedToggle', 'imgColorInvert', 'saveKeyFile', 'imgSaveKeyFile', 'audSaveKeyFile',
         'enableSpatialZones', 'patchRoiInvert', 'patchOpticalMarkers', 'patchMarkerPlacement', 'patchCoordX1', 'patchCoordY1', 'patchCoordX2', 'patchCoordY2',
         'imgEnableSpatialZones', 'imgRoiInvert', 'imgOpticalMarkers', 'imgMarkerPlacement', 'imgCoordX1', 'imgCoordY1', 'imgCoordX2', 'imgCoordY2',
         'v_spatial_mode', 'zone_priority_strength'

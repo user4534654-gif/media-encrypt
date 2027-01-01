@@ -207,17 +207,16 @@ function autoQualitySource() {
 // split; this is the preview shown while the slider moves).
 function autoQualityAudioKbps() {
     const auto = document.getElementById('a_bit_auto');
+    const codecEl = document.getElementById('a_codec');
+    const cfg = (typeof getCodecBitrateConfig === 'function' && codecEl)
+        ? getCodecBitrateConfig(codecEl.value) : null;
     if (auto && auto.checked) {
-        try {
-            const lb = window._lastBitrates || null;
-            const probed = lb && (lb.audioKbps || lb.audio_kbps);
-            if (probed && isFinite(probed) && probed > 0) return Math.round(probed);
-        } catch (e) {}
-        return 192;
+        if (cfg && cfg.lossless) return 307;  // ~FLAC 16-bit stereo estimate
+        return cfg ? cfg.def : 320;
     }
     const el = document.getElementById('a_bit_slider');
-    const v = el ? parseInt(el.value, 10) : 320;
-    return isFinite(v) && v > 0 ? v : 192;
+    const v = el ? parseInt(el.value, 10) : (cfg ? cfg.def : 320);
+    return isFinite(v) && v > 0 ? v : 320;
 }
 
 function autoQualityComputePlan() {

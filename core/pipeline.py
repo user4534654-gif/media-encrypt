@@ -63,26 +63,37 @@ def process_media(input_path, output_path, options, progress_dict, task_id):
                 if os.path.exists(temp_wav): os.remove(temp_wav)
                 raise RuntimeError("Processing cancelled by user")
 
-            # Select correct codec for audio format container to avoid silent/corrupted files
-            from core.metadata_prober import sanitize_audio_bitrate
-            out_lower = output_path.lower()
-            if out_lower.endswith('.wav'):
-                codec_args = ['-c:a', 'pcm_s16le']
-            elif out_lower.endswith('.mp3'):
-                aud_b = sanitize_audio_bitrate(options.get('aud_bitrate', '192k'), 'libmp3lame') or '192k'
-                codec_args = ['-c:a', 'libmp3lame', '-b:a', aud_b]
-            else:
-                target_codec = options.get('aud_codec', 'aac')
-                aud_b = sanitize_audio_bitrate(options.get('aud_bitrate', '192k'), target_codec)
-                if aud_b and target_codec not in ['pcm_s16le', 'flac']:
-                    codec_args = ['-c:a', target_codec, '-b:a', aud_b]
-                else:
-                    codec_args = ['-c:a', target_codec]
-                
-            LiveDebugger.log("AUDIO_ENCODE", f"Encoding final audio output -> '{output_path}' with args: {codec_args}", level="DEBUG", module="PIPELINE")
-            subprocess.run([ffmpeg_exe, '-y', '-i', temp_wav] + codec_args + ['-ar', options.get('aud_sr', '48000'), output_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creation_flags)
-            if os.path.exists(temp_wav): 
+            # Resolve codec + best bitrate against the output container so an
+            # incompatible pair (e.g. AAC in .ogg) never writes a 0-byte file.
+            from core.metadata_prober import (
+                probe_media_file, resolve_audio_output_codec, sanitize_audio_sr,
+            )
+            out_ext = os.path.splitext(output_path)[1].lower()
+            # Use the source channel count: process_audio_file upmixes mono to
+            # stereo in temp_wav, so probing the WAV would hide mono limits.
+            src_info = probe_media_file(input_path)
+            target_codec, aud_b = resolve_audio_output_codec(
+                out_ext, options.get('aud_codec', 'aac'),
+                options.get('aud_bitrate', 'auto'),
+                channels=src_info.get('audio_channels'),
+            )
+            codec_args = ['-c:a', target_codec]
+            if aud_b:
+                codec_args.extend(['-b:a', aud_b])
+            aud_sr = sanitize_audio_sr(options.get('aud_sr', '48000'), target_codec)
+
+            LiveDebugger.log("AUDIO_ENCODE", f"Encoding final audio output -> '{output_path}' with args: {codec_args} -ar {aud_sr}", level="DEBUG", module="PIPELINE")
+            enc = subprocess.run(
+                [ffmpeg_exe, '-y', '-i', temp_wav] + codec_args + ['-ar', aud_sr, output_path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding='utf-8', errors='ignore', creationflags=creation_flags,
+            )
+            if os.path.exists(temp_wav):
                 os.remove(temp_wav)
+            if enc.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+                raise RuntimeError(
+                    f"Audio encoding failed ({target_codec} -> {out_ext}): {enc.stderr.strip()[-600:]}"
+                )
             progress_dict[task_id] = 100
             LiveDebugger.log("COMPLETE", f"Audio processing finished successfully: '{output_path}'", level="INFO", module="PIPELINE")
             return

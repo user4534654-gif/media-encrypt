@@ -455,80 +455,124 @@ function toggleAudioSrAuto(isAuto, which) {
     if (typeof saveAllSettings === 'function') saveAllSettings();
 }
 
-// Dynamic Audio Bitrate Sliders
+// Audio bitrate limits mirror core/metadata_prober.py AUDIO_CODEC_LIMITS.
+// Auto always resolves to the best bitrate the selected codec supports.
+const AUDIO_CODEC_QUALITY = {
+    auto:       { min: 32, max: 512, step: 32, def: 512, lossless: false },
+    aac:        { min: 32, max: 320, step: 32, def: 320, lossless: false },
+    libmp3lame: { min: 32, max: 320, step: 32, def: 320, lossless: false },
+    libopus:    { min: 32, max: 512, step: 32, def: 512, lossless: false },
+    flac:       { lossless: true },
+    pcm_s16le:  { lossless: true }
+};
+
 function getCodecBitrateConfig(codec) {
-    const c = (codec || '').toLowerCase();
-    if (c === 'libopus') {
-        return { min: 32, max: 512, step: 32, def: 512, lossless: false };
-    } else if (c === 'libmp3lame') {
-        return { min: 32, max: 320, step: 32, def: 320, lossless: false };
-    } else if (c === 'aac') {
-        return { min: 32, max: 320, step: 32, def: 320, lossless: false };
-    } else if (c === 'flac' || c === 'pcm_s16le') {
-        return { min: 0, max: 0, step: 0, def: 0, lossless: true };
-    } else {
-        return { min: 32, max: 320, step: 32, def: 320, lossless: false };
+    return AUDIO_CODEC_QUALITY[String(codec || 'auto').toLowerCase()] || AUDIO_CODEC_QUALITY.aac;
+}
+
+function getAudioQualityElements(which) {
+    const prefix = which === 'video' ? 'a' : 'audio';
+    const upper = which === 'video' ? 'aBit' : 'audioBit';
+    return {
+        codec: document.getElementById(prefix + '_codec'),
+        slider: document.getElementById(prefix + '_bit_slider'),
+        val: document.getElementById(prefix + '_bit_val'),
+        label: document.getElementById(prefix + '_bit_label'),
+        auto: document.getElementById(prefix + '_bit_auto'),
+        container: document.getElementById(upper + 'SliderContainer')
+    };
+}
+
+function refreshAudioBitrateUI(which, resetToBest) {
+    const els = getAudioQualityElements(which);
+    if (!els.codec || !els.slider) return;
+    const config = getCodecBitrateConfig(els.codec.value);
+    const selected = els.codec.options && els.codec.options[els.codec.selectedIndex];
+    const codecName = selected ? selected.text.split(' (')[0].trim() : 'Codec';
+
+    if (config.lossless) {
+        // Auto stays checked for lossless codecs so the form submits 'auto'
+        // and never a meaningless placeholder bitrate.
+        if (els.auto) { els.auto.checked = true; els.auto.disabled = true; }
+        els.slider.disabled = true;
+        if (els.container) els.container.style.display = 'none';
+        if (els.val) els.val.innerText = 'Lossless';
+        if (els.label) {
+            els.label.innerHTML = `Audio Bitrate: Auto · Lossless (${codecName})<span class="help-tip">❔<span class="tooltip-text">${codecName} is lossless/uncompressed: no bitrate setting is needed, maximum quality is preserved.</span></span>`;
+        }
+        return;
+    }
+
+    if (els.auto) els.auto.disabled = false;
+    els.slider.disabled = false;
+    els.slider.min = config.min;
+    els.slider.max = config.max;
+    els.slider.step = config.step;
+    const current = parseInt(els.slider.value, 10);
+    if (resetToBest || !Number.isFinite(current) || current < config.min || current > config.max) {
+        els.slider.value = config.def;
+    }
+
+    const isAuto = els.auto ? els.auto.checked : false;
+    if (els.container) els.container.style.display = isAuto ? 'none' : 'flex';
+    const bestText = els.codec.value === 'libopus'
+        ? '512k stereo / 256k mono'
+        : els.codec.value === 'auto'
+            ? '320k AAC & MP3, 512k Opus'
+            : `${config.def}k`;
+    if (els.val) els.val.innerText = els.slider.value + 'k';
+    if (els.label) {
+        if (isAuto) {
+            els.label.innerHTML = `Audio Bitrate: Auto · Best for ${codecName} (${bestText})<span class="help-tip">❔<span class="tooltip-text">Automatically uses the highest quality supported by the selected codec and output format. Mono Opus is limited to 256k by the encoder.</span></span>`;
+        } else {
+            els.label.innerHTML = `Audio Bitrate: ${els.slider.value}k · ${codecName} (max ${config.max}k)<span class="help-tip">❔<span class="tooltip-text">Manual bitrate, clamped to the selected codec's maximum. Turn Auto on for the best quality without guesswork.</span></span>`;
+        }
     }
 }
 
 function onAudioCodecChanged(which) {
-    const codecSelect = which === 'video' ? document.getElementById('a_codec') : document.getElementById('audio_codec');
-    const slider = which === 'video' ? document.getElementById('a_bit_slider') : document.getElementById('audio_bit_slider');
-    const valSpan = which === 'video' ? document.getElementById('a_bit_val') : document.getElementById('audio_bit_val');
-    const label = which === 'video' ? document.getElementById('a_bit_label') : document.getElementById('audio_bit_label');
-    const autoCheck = which === 'video' ? document.getElementById('a_bit_auto') : document.getElementById('audio_bit_auto');
-
-    if (!codecSelect || !slider) return;
-
-    const config = getCodecBitrateConfig(codecSelect.value);
-
-    if (config.lossless) {
-        slider.disabled = true;
-        if (valSpan) valSpan.innerText = 'Lossless';
-        if (label) label.innerHTML = 'Audio Bitrate: Lossless<span class="help-tip">❔<span class="tooltip-text">Selected codec is lossless/uncompressed (bitrate is N/A).</span></span>';
-        if (autoCheck) autoCheck.disabled = true;
-    } else {
-        slider.disabled = false;
-        slider.min = config.min;
-        slider.max = config.max;
-        slider.step = config.step;
-        if (parseInt(slider.value) > config.max || parseInt(slider.value) < config.min || slider.value === '0') {
-            slider.value = config.def;
-        }
-        if (valSpan) valSpan.innerText = slider.value + 'k';
-        const isMax = parseInt(slider.value) === config.max;
-        if (label) label.innerHTML = `Audio Bitrate: ${slider.value}k${isMax ? ' (Max)' : ''}<span class="help-tip">❔<span class="tooltip-text">Higher audio bitrate improves sound quality. Defaults to codec maximum.</span></span>`;
-        if (autoCheck) autoCheck.disabled = false;
-    }
-
+    const els = getAudioQualityElements(which);
+    if (!els.codec || !els.slider) return;
+    // Switching codec resets to that codec's best quality: a bitrate from the
+    // previous codec must never leak into the new one.
+    if (els.auto) els.auto.checked = true;
+    refreshAudioBitrateUI(which, true);
     if (typeof saveAllSettings === 'function') saveAllSettings();
 }
 
 function syncAudioBitLabel(which) {
-    const codecSelect = which === 'video' ? document.getElementById('a_codec') : document.getElementById('audio_codec');
-    const slider = which === 'video' ? document.getElementById('a_bit_slider') : document.getElementById('audio_bit_slider');
-    const valSpan = which === 'video' ? document.getElementById('a_bit_val') : document.getElementById('audio_bit_val');
-    const label = which === 'video' ? document.getElementById('a_bit_label') : document.getElementById('audio_bit_label');
-
-    if (!slider || !valSpan) return;
-    valSpan.innerText = slider.value + 'k';
-    const config = getCodecBitrateConfig(codecSelect ? codecSelect.value : 'auto');
-    const isMax = parseInt(slider.value) === config.max;
-    if (label) {
-        label.innerHTML = `Audio Bitrate: ${slider.value}k${isMax ? ' (Max)' : ''}<span class="help-tip">❔<span class="tooltip-text">Higher audio bitrate improves sound quality. Defaults to codec maximum.</span></span>`;
-    }
+    refreshAudioBitrateUI(which, false);
 }
 
 function toggleAudioBitAuto(isAuto, which) {
-    const container = which === 'video' ? document.getElementById('aBitSliderContainer') : document.getElementById('audioBitSliderContainer');
-    const label = which === 'video' ? document.getElementById('a_bit_label') : document.getElementById('audio_bit_label');
-    if (container) container.style.display = isAuto ? 'none' : 'flex';
-    if (label && isAuto) {
-        label.innerHTML = `Audio Bitrate: Auto (Match Input)<span class="help-tip">❔<span class="tooltip-text">Preserves input audio bitrate or uses safe format defaults.</span></span>`;
-    } else if (label) {
-        syncAudioBitLabel(which);
-    }
+    const els = getAudioQualityElements(which);
+    if (els.auto) els.auto.checked = !!isAuto;
+    refreshAudioBitrateUI(which, false);
     if (typeof saveAllSettings === 'function') saveAllSettings();
+}
+
+// Containers only accept certain encoders (mirrors AUDIO_CONTAINER_CODECS in
+// core/metadata_prober.py). Switching format replaces an unsupported codec so
+// the UI never promises an encoding that FFmpeg cannot mux.
+const AUDIO_CONTAINER_CODECS = {
+    '.wav': ['pcm_s16le', 'flac'],
+    '.mp3': ['libmp3lame'],
+    '.ogg': ['libopus', 'flac'],
+    '.flac': ['flac'],
+    '.m4a': ['aac']
+};
+
+function syncCodecWithContainer(which) {
+    const fmtId = which === 'video' ? 'v_fmt' : 'audio_fmt';
+    const fmtEl = document.getElementById(fmtId);
+    const els = getAudioQualityElements(which);
+    if (!fmtEl || !els.codec) return;
+    const fmt = fmtEl.value;
+    let allowed = AUDIO_CONTAINER_CODECS[fmt];
+    if (which === 'video' && fmt === '.webm') allowed = ['libopus'];
+    if (!allowed || allowed.includes(els.codec.value)) return;
+    els.codec.value = allowed[0];
+    onAudioCodecChanged(which);
 }
 
 const aBitSlider = document.getElementById('a_bit_slider');

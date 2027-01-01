@@ -2228,14 +2228,15 @@ body.layout-mobile .ios-upload-btn {
     min-width: 100%;
 }
 
-/* On real phones drop the fake device bezel: it costs 12px of border plus
-   16px of margin on every side, which is exactly what narrow panels lack. */
+/* On real phones keep a slim bezel and rounded corners so the frame and
+   header match the iOS look instead of turning into a square block. */
 @media (max-width: 768px) {
     body.layout-mobile .ios-device-container {
         max-width: 100%;
-        margin: 0;
-        border: none;
-        border-radius: 0;
+        margin: 6px auto;
+        border: 3px solid #222222;
+        border-radius: 18px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     }
 }
 
@@ -2249,9 +2250,14 @@ body.layout-mobile .ios-upload-btn {
 
     body .ios-device-container {
         max-width: 100%;
-        margin: 0;
-        border: none;
-        border-radius: 0;
+        margin: 6px auto;
+        border: 3px solid #222222;
+        border-radius: 18px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+
+    body .ios-navigation-bar {
+        border-radius: 15px 15px 0 0;
     }
 
     body .ios-group-row-grid,

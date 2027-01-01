@@ -96,10 +96,10 @@
             </div>
             <div>
                 <div class="flex-row" style="justify-content: space-between; display: flex; align-items: center; margin-bottom: 2px;">
-                    <label class="ios-label" id="audio_bit_label" style="margin-bottom: 0;">Audio Bitrate: 320k (Max)<span class="help-tip">❔<span class="tooltip-text">Higher audio bitrate improves sound quality. Defaults to codec maximum.</span></span></label>
-                    <label class="ios-switch-label" style="font-size: 11px; margin-bottom: 0;"><input type="checkbox" id="audio_bit_auto" onchange="toggleAudioBitAuto(this.checked, 'audio')"> Auto</label>
+                    <label class="ios-label" id="audio_bit_label" style="margin-bottom: 0;">Audio Bitrate: Auto · Best for Codec<span class="help-tip">❔<span class="tooltip-text">Automatically uses the highest quality supported by the selected codec and output format.</span></span></label>
+                    <label class="ios-switch-label" style="font-size: 11px; margin-bottom: 0;"><input type="checkbox" id="audio_bit_auto" checked onchange="toggleAudioBitAuto(this.checked, 'audio')"> Auto</label>
                 </div>
-                <div id="audioBitSliderContainer" style="display: flex; align-items: center; gap: 12px; margin-top: 4px;">
+                <div id="audioBitSliderContainer" style="display: none; align-items: center; gap: 12px; margin-top: 4px;">
                     <input type="range" id="audio_bit_slider" min="32" max="320" step="32" value="320" style="flex: 1; accent-color: #007aff;">
                     <span id="audio_bit_val" style="font-size: 13px; font-weight: bold; width: 60px; text-align: right;">320k</span>
                 </div>
@@ -107,7 +107,7 @@
         </div>
         <div class="ios-group-row" style="border-top: 1px solid #e0e0e0;">
             <label class="ios-label">Audio Format<span class="help-tip">❔<span class="tooltip-text">The output format for the encrypted audio. WAV is lossless and fast; MP3/OGG are compressed.</span></span></label>
-            <select id="audio_fmt" class="ios-select">
+            <select id="audio_fmt" class="ios-select" onchange="syncCodecWithContainer('audio')">
                 <option value="auto" selected>Auto (Match Input)</option>
                 <option value=".wav">.wav</option>
                 <option value=".mp3">.mp3</option>

@@ -158,9 +158,95 @@ def main():
         gb_vcap.release()
         print("  PASS guard-band seam protection (|gb_2) image + video roundtrip")
 
+        # Temporal frame split (normal video): duration expands by N, decrypt merges back
+        ts_enc = as_json(cli("--json", "--quiet", "encrypt", video, "--cols", "4", "--rows", "4",
+                             "--seed", "6262", "--temporal-split", "2", "--temporal-interval", "0.2",
+                             "--no-save-key", "--out", out))
+        ts_key = ts_enc["results"][0]["key"]
+        assert "|ts2_0.2" in ts_key, ts_key
+        ts_enc_cap = cv2.VideoCapture(ts_enc["results"][0]["output"])
+        ts_enc_frames = int(ts_enc_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        ts_enc_cap.release()
+        orig_vcap = cv2.VideoCapture(video)
+        orig_frames = int(orig_vcap.get(cv2.CAP_PROP_FRAME_COUNT))
+        orig_vcap.release()
+        assert ts_enc_frames == orig_frames * 2, f"Expected {orig_frames * 2} frames, got {ts_enc_frames}"
+        ts_dec = as_json(cli("--json", "--quiet", "decrypt", ts_enc["results"][0]["output"],
+                             "--key", ts_key, "--out", out))
+        assert ts_dec["status"] == "completed" and os.path.isfile(ts_dec["results"][0]["output"]), ts_dec
+        ts_dec_cap = cv2.VideoCapture(ts_dec["results"][0]["output"])
+        assert (int(ts_dec_cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(ts_dec_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (64, 64)
+        ts_dec_frames = int(ts_dec_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        ts_dec_cap.release()
+        assert abs(ts_dec_frames - orig_frames) <= 1, f"Expected ~{orig_frames} restored frames, got {ts_dec_frames}"
+        print("  PASS temporal frame split (|ts2_0.2) normal video roundtrip")
+
+        # Temporal frame split + optical marker spatial zone roundtrip (160x120 for reliable optical fiducials)
+        tsz_vid = os.path.join(WORK, "tsz_src.mp4")
+        tsz_vw = cv2.VideoWriter(tsz_vid, cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 120))
+        for _fi in range(10):
+            _fr = np.full((120, 160, 3), 90, dtype=np.uint8)
+            cv2.rectangle(_fr, (32, 24), (128, 96), (40 + _fi * 15, 180 - _fi * 8, 200), -1)
+            tsz_vw.write(_fr)
+        tsz_vw.release()
+        tsz_enc = as_json(cli("--json", "--quiet", "encrypt", tsz_vid, "--cols", "4", "--rows", "4",
+                              "--seed", "7373", "--patch-roi", "[0.2,0.2,0.8,0.8]",
+                              "--optical-markers", "--marker-placement", "outside",
+                              "--temporal-split", "2", "--temporal-interval", "0.2",
+                              "--no-save-key", "--out", out))
+        tsz_key = tsz_enc["results"][0]["key"]
+        assert "|ts2_0.2" in tsz_key and "|opt_out" in tsz_key, tsz_key
+        tsz_ecap = cv2.VideoCapture(tsz_enc["results"][0]["output"])
+        tsz_eframes = int(tsz_ecap.get(cv2.CAP_PROP_FRAME_COUNT))
+        tsz_ecap.release()
+        assert tsz_eframes == 20, f"Expected 20 encrypted zone frames, got {tsz_eframes}"
+        tsz_dec = as_json(cli("--json", "--quiet", "decrypt", tsz_enc["results"][0]["output"],
+                              "--key", tsz_key, "--out", out))
+        assert tsz_dec["status"] == "completed" and os.path.isfile(tsz_dec["results"][0]["output"]), tsz_dec
+        tsz_dcap = cv2.VideoCapture(tsz_dec["results"][0]["output"])
+        assert (int(tsz_dcap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(tsz_dcap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (160, 120)
+        tsz_dframes = int(tsz_dcap.get(cv2.CAP_PROP_FRAME_COUNT))
+        tsz_dcap.release()
+        assert abs(tsz_dframes - 10) <= 1, f"Expected ~10 restored zone frames, got {tsz_dframes}"
+        print("  PASS temporal frame split + optical marker spatial zone roundtrip")
+
+        # Temporal frame split + Center Video (blinking B&W border) roundtrip
+        tsc_enc = as_json(cli("--json", "--quiet", "encrypt", tsz_vid, "--center", tsz_vid,
+                              "--cols", "4", "--rows", "4", "--seed", "8484",
+                              "--encrypt-mode", "both", "--temporal-split", "2", "--temporal-interval", "0.2",
+                              "--no-save-key", "--out", out))
+        tsc_key = tsc_enc["results"][0]["key"]
+        assert "|ts2_0.2" in tsc_key, tsc_key
+        tsc_ecap = cv2.VideoCapture(tsc_enc["results"][0]["output"])
+        tsc_eframes = int(tsc_ecap.get(cv2.CAP_PROP_FRAME_COUNT))
+        tsc_ecap.release()
+        assert tsc_eframes == 20, f"Expected 20 encrypted center frames, got {tsc_eframes}"
+        tsc_dec = as_json(cli("--json", "--quiet", "decrypt", tsc_enc["results"][0]["output"],
+                              "--key", tsc_key, "--out", out))
+        assert tsc_dec["status"] == "completed" and os.path.isfile(tsc_dec["results"][0]["output"]), tsc_dec
+        tsc_dcap = cv2.VideoCapture(tsc_dec["results"][0]["output"])
+        tsc_dframes = int(tsc_dcap.get(cv2.CAP_PROP_FRAME_COUNT))
+        tsc_dcap.release()
+        assert abs(tsc_dframes - 10) <= 1, f"Expected ~10 restored center frames, got {tsc_dframes}"
+        print("  PASS temporal frame split + center video blinking border roundtrip")
+
         cli("--json", "--quiet", "encrypt", wav, "--aud-method", "band_scramble",
             "--carrier-freq", "2000", "--no-save-key", "--out", out)
         print("  PASS CLI-only audio method")
+
+        # Auto audio quality picks the codec's best bitrate and resolves
+        # incompatible codec/container pairs the same way the UI does.
+        from core.metadata_prober import probe_media_file
+        audio_cfg = os.path.join(WORK, "audio_auto.json")
+        with open(audio_cfg, "w", encoding="utf-8") as fh:
+            json.dump({"aud_codec": "aac", "aud_bitrate": "auto", "aud_format": ".ogg"}, fh)
+        aud_res = as_json(cli("--json", "--quiet", "encrypt", wav, "--config", audio_cfg,
+                              "--no-save-key", "--out", out))
+        assert aud_res["status"] == "completed", aud_res
+        aud_out = aud_res["results"][0]["output"]
+        assert os.path.getsize(aud_out) > 0
+        assert "opus" in str(probe_media_file(aud_out).get("audio_codec")), aud_out
+        print("  PASS CLI auto audio codec quality + container fallback")
 
         # Packed center: cover + pre-encrypted center pass through untouched;
         # decrypt outputs ONLY the zoomed center (one result file).

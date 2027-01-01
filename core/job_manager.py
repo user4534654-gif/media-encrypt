@@ -3,7 +3,12 @@ import time
 import secrets
 import threading
 import traceback
-from core.crypto import clean_key, hash_str, compress_key, decompress_key, generate_qr_code, normalize_color_invert
+from core.crypto import (
+    clean_key, hash_str, compress_key, decompress_key, generate_qr_code,
+    normalize_color_invert,
+    parse_temporal_split, parse_temporal_interval,
+    format_temporal_split_tag, parse_temporal_split_tag,
+)
 from core.grid_utils import format_center_key, parse_grid_align, parse_guard_band
 from core.pipeline import process_media
 from core.metadata_prober import probe_media_file, is_image_filename, IMAGE_EXTENSIONS, writable_image_ext
@@ -229,7 +234,7 @@ class JobManager:
                     'vid_preset': form_data.get('vid_preset', 'medium'),
                     'aud_sr': self.sanitize_sr_fn(raw_aud_sr, raw_aud_codec),
                     'aud_codec': raw_aud_codec,
-                    'aud_bitrate': form_data.get('aud_bitrate', '192k'),
+                    'aud_bitrate': form_data.get('aud_bitrate', 'auto'),
                     'carrier_freq': int(form_data.get('carrier_freq', 8000)) if form_data.get('carrier_freq') and str(form_data.get('carrier_freq')).isdigit() else 8000,
                     'no_scale': form_data.get('no_scale') in [True, 'true', 'True', '1'],
                     'aud_method': form_data.get('aud_method', 'inversion'),
@@ -329,6 +334,8 @@ class JobManager:
                         'grid_align': form_data.get('grid_align', 'off'),
                         'guard_band': parse_guard_band(form_data.get('guard_band', 'off')),
                         'color_invert': normalize_color_invert(form_data.get('color_invert', 'off')),
+                        'temporal_split': parse_temporal_split(form_data.get('temporal_split', 'off')),
+                        'temporal_interval': parse_temporal_interval(form_data.get('temporal_interval', 1.0)),
                     })
                     if options.get('video_encrypt_mode') == 'packed':
                         # Packed: composite only — cover audio passes through
@@ -510,9 +517,12 @@ class JobManager:
                     _gb_tag = f"|gb_{_gb}" if (_gb > 0 and options.get('process_video')) else ""
                     _ci = normalize_color_invert(options.get('color_invert'))
                     _ci_tag = "|ci_all" if (_ci == 'full' and options.get('process_video')) else ("|ci_blk" if (_ci == 'blocks' and options.get('process_video')) else "")
+                    _ts_n = parse_temporal_split(options.get('temporal_split'))
+                    _ts_iv = parse_temporal_interval(options.get('temporal_interval', 1.0))
+                    _ts_tag = format_temporal_split_tag(_ts_n, _ts_iv) if (_ts_n >= 2 and options.get('process_video')) else ""
 
                     if options['process_video'] and options['process_audio']:
-                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}{_ga_tag}{_gb_tag}{_ci_tag}"
+                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}{_ga_tag}{_gb_tag}{_ci_tag}{_ts_tag}"
                         if options.get('center'):
                             key += format_center_key(options.get('center_size', '1/4'))
                         if options['video_encrypt_mode'] == 'center':
@@ -545,7 +555,7 @@ class JobManager:
                         elif options['aud_track'] == 'right':
                             key += "|at_r"
                     else:
-                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}{_ga_tag}{_gb_tag}{_ci_tag}"
+                        key = f"{options['cols']}x{options['rows']}|{sid}{patch_tag}{spatial_tag}{_ga_tag}{_gb_tag}{_ci_tag}{_ts_tag}"
                         if options.get('center'):
                             key += format_center_key(options.get('center_size', '1/4'))
                         if options['video_encrypt_mode'] == 'center':
@@ -783,6 +793,10 @@ class JobManager:
                                 options['color_invert'] = 'full'
                             elif part == 'ci_blk':
                                 options['color_invert'] = 'blocks'
+                            elif part.startswith('ts') and len(part) > 2 and part[2].isdigit():
+                                _ts_n, _ts_iv = parse_temporal_split_tag(part)
+                                options['temporal_split'] = _ts_n
+                                options['temporal_interval'] = _ts_iv
 
                     out_path = os.path.join(self.decrypted_folder, f"restored_{base_name}{out_ext}")
                     LiveDebugger.log("Start Process", f"Decrypting '{display_name}' -> '{out_path}' | Key: '{raw_key}'", level="INFO", module="JOB")
